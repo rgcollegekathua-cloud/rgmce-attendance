@@ -18,9 +18,10 @@ Only `docs/` and `apps-script/` are needed for the live application.
 4. Three clear actions: **Check In**, **Check Out** and **Mark Leave**.
    A compact **Attendance Status** card and a line under it explain the current
    state and the next permitted action.
-5. Tapping Check In or Check Out asks for one GPS reading, checks it is within
-   the college radius (default 200 m), then sends the request. Leave needs no
-   location.
+5. Tapping Check In or Check Out asks for one GPS reading and sends the location
+   plus its accuracy. The **server** re-checks both: accuracy must be within
+   `MAX_ACCURACY_M` and the Haversine distance must be within `RADIUS_M`, so the
+   phone alone cannot decide. Leave needs no location.
 6. All three actions ask for confirmation before saving. While a request is
    running, the buttons are disabled so a double tap cannot submit twice.
 7. Apps Script writes the row in Google Sheets with a server-generated time
@@ -41,7 +42,8 @@ Only `docs/` and `apps-script/` are needed for the live application.
 | Check-in before check-out | Check Out is rejected until check-in exists for that day |
 | One action per day | A second check-in, check-out or Leave is rejected with a clear message |
 | Leave vs Attendance | Leave is rejected if attendance already exists, and vice versa |
-| Attendance status | Check-in shows `Present`; Leave shows `Leave` |
+| Attendance status | Check-in shows the server's status, `On time` or `Late`; Leave shows `Leave` |
+| GPS evidence | Coordinates, accuracy and campus distance are re-checked on the server |
 | Automatic leave | Teachers with no check-in and no leave by 3:00 PM are marked `Leave` by the scheduled trigger |
 | Teacher ID privacy | Kept internally only; never rendered in the frontend |
 
@@ -69,11 +71,67 @@ A successful action is never followed by a duplicate success/error notification;
 if the status refresh fails after a successful action, the success is kept and
 the status card offers a retry.
 
+## Automatic Leave trigger
+
+An administrator must run `createAutoLeaveTrigger()` **once** from the Apps Script
+editor and confirm on the **Triggers** page that one time-driven trigger exists for
+`autoMarkAbsentAsLeave`. It runs daily around 3:01 PM IST, removes any previous
+trigger for that job before creating a new one, and skips inactive teachers, anyone
+who already checked in, and anyone already on leave. It never overwrites existing
+attendance or leave rows.
+
+## Optional face verification
+
+Face verification is **off by default** (`REQUIRE_FACE = no`). When enabled, a
+teacher must register their face once and the server compares each Check In/Check
+Out against the stored template.
+
+- **Enrollment (admin):** add a temporary helper
+  `function makeToken() { return createEnrollmentToken('T001'); }`, run it once and
+  copy the token (Apps Script's Run button does not accept arguments). Open
+  `docs/enroll.html`, enter the Teacher ID, the one-time token and consent, then
+  capture the face. Tokens expire after 15 minutes and cannot be reused.
+- **Capture:** the phone's front camera detects exactly one face, requires a blink,
+  then computes a 128-dimension face template. The camera stops immediately.
+- **Storage:** only the mathematical template is stored (in the private `Faces`
+  sheet), never a photograph or video.
+- **Server validation:** the descriptor must be exactly 128 finite numbers in a
+  reasonable range, the template version must be supported, and the teacher must be
+  active with a valid, unused, unexpired token and explicit consent.
+- **Server check:** the Apps Script backend compares the submitted template with
+  the enrolled one (Euclidean distance ≤ `FACE_MATCH_THRESHOLD`, default 0.6).
+
+### Honest security limits of face verification
+
+- Detection is **not** recognition, and a blink/head-turn check is **not**
+  spoof-proof. A video replay or virtual camera can defeat it.
+- The liveness check runs on the phone and **cannot be verified by the server**.
+- The server only proves that a template close to the enrolled one was sent. A
+  captured template can be replayed within its similarity range.
+- This feature is a **deterrent and an audit aid, not strong authentication**.
+
+## College Wi-Fi verification (deferred)
+
+Normal browsers cannot read the Wi-Fi SSID, and a GitHub Pages site cannot safely
+call a local HTTP endpoint (mixed content). Reliable "on college Wi-Fi" validation
+needs an on-campus verifier device with HTTPS and split-horizon DNS. That
+infrastructure is **not** part of this free-tier deployment, so it is deferred.
+
+- `REQUIRE_WIFI` stays `no`. The server never reports Wi-Fi as verified.
+- If it is ever set to `yes`, attendance is **rejected with a clear message** until
+  a verifier is configured — it is never silently bypassed.
+- The frontend keeps an extension point (`CONFIG.WIFI_VERIFIER_URL` and
+  `verifyCollegeWifi()`), ready for a future LAN verifier and short-lived signed
+  token validated by the server.
+
 ## Security limits of this MVP (please read)
 
 - Anyone who guesses a Teacher ID can mark attendance for it. There are no passwords yet.
-- The GPS check runs on the phone, so a spoofed location can bypass it. Submitted
-  coordinates are stored for the admin to review.
+- GPS evidence is re-checked on the server (accuracy + Haversine radius), but the
+  coordinates still come from the phone and **can be spoofed**. Treat GPS as a
+  deterrent and audit trail, not proof of physical presence.
+- Face verification is optional and, even when on, is not strong authentication
+  (see the limits above).
 - Do not put real staff data in a public repository. The spreadsheet stays private;
   only the Apps Script web URL is public.
 
@@ -83,7 +141,9 @@ the status card offers a retry.
 |---|---|
 | `docs/index.html` | The app page (served by GitHub Pages) |
 | `docs/styles.css` | Mobile-friendly styling |
-| `docs/app.js` | Teacher ID flow, GPS check, action buttons |
+| `docs/app.js` | Teacher ID flow, GPS/face flow, action buttons |
+| `docs/enroll.html` | One-time admin face enrollment page (token + consent) |
+| `docs/vendor/`, `docs/models/` | Version-pinned face-api library and models (~8 MB) |
 | `apps-script/Code.gs` | The whole backend — paste into Google Apps Script |
 | `apps-script/test/logic.test.mjs` | Local tests for the backend rules |
 | `apps-script/test/frontend.test.mjs` | Local tests for the frontend button states and privacy |
@@ -100,9 +160,20 @@ Raw history is never rewritten.
 
 **Leaves sheet:** `Teacher ID | Teacher Name | Date | Leave Time | Marked At`
 
+**Faces sheet** (created by `setup()`, private): `Teacher ID | Face Template |
+Face Registered At | Template Version | Consent At`. Only the numeric template is
+stored — no photographs. Delete a row to remove a teacher's biometric data.
+
 **Config sheet:** `Key | Value` with `COLLEGE_LAT`, `COLLEGE_LNG`, `RADIUS_M`,
-`MAX_ACCURACY_M`. Edit these values directly in the sheet — no code change
-needed. The defaults already point at the college campus.
+`MAX_ACCURACY_M`, `LATE_AFTER`, `REQUIRE_FACE`, `REQUIRE_WIFI`,
+`FACE_MATCH_THRESHOLD`, `WIFI_TOKEN_TTL_S`. Edit these values directly in the
+sheet — no code change needed. The confirmed campus coordinates are
+`32.40467558, 75.50894737`. Both `REQUIRE_FACE` and `REQUIRE_WIFI` default to `no`.
+
+> **Radius/accuracy discrepancy:** the current configuration uses `RADIUS_M = 200`
+> and `MAX_ACCURACY_M = 250`, while an earlier project configuration used `100` and
+> `150`. Do not change these automatically; the administrator must confirm the
+> intended values. Existing `Config` rows are never overwritten by `setup()`.
 
 ## Local checks that were run
 

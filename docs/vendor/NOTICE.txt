@@ -1,0 +1,18 @@
+Third-party assets in this folder and docs/models/
+=================================================
+
+face-api.js (library) and the face models
+  Package : @vladmandic/face-api
+  Version : 1.7.15 (pinned)
+  Source  : https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/
+  License : MIT (see LICENSE-face-api.txt)
+
+Files
+  docs/vendor/face-api.js
+  docs/models/tiny_face_detector_model.bin / -weights_manifest.json
+  docs/models/face_landmark_68_model.bin / -weights_manifest.json
+  docs/models/face_recognition_model.bin / -weights_manifest.json
+
+These files are served by GitHub Pages so face verification works offline from
+the public site. All face matching runs in the browser; only a numeric template
+is sent to the Apps Script backend.

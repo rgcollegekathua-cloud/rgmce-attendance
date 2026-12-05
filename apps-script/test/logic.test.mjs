@@ -104,7 +104,7 @@ class MockSheet {
 }
 
 function makeContext({ nowIso, teachers, attendance, config, leaves }) {
-  const now = new Date(nowIso);
+  let nowMs = new Date(nowIso).getTime();
   const sheets = {
     Teachers: new MockSheet("Teachers", teachers),
     Attendance: new MockSheet("Attendance", attendance),
@@ -119,16 +119,61 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
   };
 
   class MockDate extends Date {
-    constructor(...args) { super(...(args.length ? args : [now.getTime()])); }
-    static now() { return now.getTime(); }
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
   }
 
+  const cacheStore = new Map();
+  const triggers = [];
   const ctx = {
     console,
     Date: MockDate,
     PropertiesService: {
       getScriptProperties() {
         return { getProperty: () => "SPREAD123", setProperty: () => {} };
+      }
+    },
+    CacheService: {
+      getScriptCache() {
+        return {
+          get: (k) => {
+            const entry = cacheStore.get(k);
+            if (!entry) return null;
+            if (entry.expiresAt && MockDate.now() > entry.expiresAt) {
+              cacheStore.delete(k);
+              return null;
+            }
+            return entry.value;
+          },
+          put: (k, v, ttlSeconds) => {
+            const expiresAt = ttlSeconds ? MockDate.now() + ttlSeconds * 1000 : 0;
+            cacheStore.set(k, { value: v, expiresAt });
+          },
+          remove: (k) => { cacheStore.delete(k); }
+        };
+      }
+    },
+    ScriptApp: {
+      getProjectTriggers: () => triggers.slice(),
+      deleteTrigger: (t) => {
+        const i = triggers.indexOf(t);
+        if (i >= 0) triggers.splice(i, 1);
+      },
+      newTrigger: (handler) => {
+        const builder = {
+          timeBased() { return builder; },
+          everyDays() { return builder; },
+          everyHours() { return builder; },
+          atHour() { return builder; },
+          nearMinute() { return builder; },
+          inTimezone() { return builder; },
+          create() {
+            const trigger = { handler, getHandlerFunction() { return handler; } };
+            triggers.push(trigger);
+            return trigger;
+          }
+        };
+        return builder;
       }
     },
     SpreadsheetApp: {
@@ -146,7 +191,8 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
           return formatDateMock(date, tz, "yyyy-MM-dd") + " " + formatDateMock(date, tz, "HH:mm:ss");
         }
         return formatDateMock(date, tz, pattern);
-      }
+      },
+      getUuid() { return "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"; }
     },
     ContentService: {
       MimeType: { JSON: "application/json" },
@@ -155,16 +201,27 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
       }
     },
     _sheets: sheets,
-    _lock: lock
+    _lock: lock,
+    _triggers: triggers,
+    _advance(ms) { nowMs += ms; }
   };
   vm.createContext(ctx);
   vm.runInContext(code, ctx);
   return ctx;
 }
 
-function call(ctx, payload) {
+function post(ctx, payload) {
   const out = ctx.doPost({ postData: { contents: JSON.stringify(payload) } });
   return JSON.parse(out.getContent());
+}
+
+// The real client always sends a GPS accuracy with a mark request. Tests that
+// are not specifically about GPS get a realistic value; GPS tests can use
+// post() to send exact (or missing) evidence.
+function call(ctx, payload) {
+  const body = Object.assign({}, payload);
+  if (body.action === "mark" && body.accuracy === undefined) body.accuracy = 25;
+  return post(ctx, body);
 }
 
 const TEACHERS = [
@@ -430,7 +487,7 @@ test("departure without arrival is rejected", () => {
   const ctx = fresh();
   const res = call(ctx, { action: "mark", teacherId: "T003", type: "departure", lat: 32.7, lng: 75.3 });
   assert.equal(res.ok, false);
-  assert.match(res.error, /arrival has not been recorded/i);
+  assert.match(res.error, /check-in has not been recorded/i);
 });
 
 test("duplicate departure is rejected", () => {
@@ -453,6 +510,8 @@ test("invalid coordinates are rejected", () => {
   const ctx = fresh();
   assert.equal(call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: "x", lng: 75.3 }).ok, false);
   assert.equal(call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 999, lng: 75.3 }).ok, false);
+  assert.equal(call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lng: 75.3 }).ok, false);
+  assert.equal(call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7 }).ok, false);
 });
 
 test("today returns current status for the teacher", () => {
@@ -548,7 +607,7 @@ test("leave is rejected when attendance already exists", () => {
   call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
   const res = call(ctx, { action: "leave", teacherId: "T001" });
   assert.equal(res.ok, false);
-  assert.match(res.error, /cannot be recorded after arrival or departure/i);
+  assert.match(res.error, /cannot be recorded after check-in or check-out/i);
 });
 
 test("attendance is rejected when leave was already recorded", () => {
@@ -624,4 +683,327 @@ test("doGet reports service health", () => {
   const ctx = fresh();
   const out = ctx.doGet();
   assert.equal(JSON.parse(out.getContent()).ok, true);
+});
+
+// ---- Face enrollment and face gate -----------------------------------------
+
+function vec(value) {
+  return Array.from({ length: 128 }, () => value);
+}
+
+const CONFIG_FACE_ON = [
+  ["Key", "Value"],
+  ["COLLEGE_LAT", 32.7],
+  ["COLLEGE_LNG", 75.3],
+  ["RADIUS_M", 100],
+  ["LATE_AFTER", "10:00"],
+  ["MAX_ACCURACY_M", 150],
+  ["REQUIRE_FACE", "yes"],
+  ["FACE_MATCH_THRESHOLD", 0.6]
+];
+
+const CONFIG_WIFI_ON = [
+  ["Key", "Value"],
+  ["COLLEGE_LAT", 32.7],
+  ["COLLEGE_LNG", 75.3],
+  ["RADIUS_M", 100],
+  ["LATE_AFTER", "10:00"],
+  ["MAX_ACCURACY_M", 150],
+  ["REQUIRE_WIFI", "yes"]
+];
+
+test("config reports face and wifi flags (off by default)", () => {
+  const res = call(fresh(), { action: "config" });
+  assert.equal(res.ok, true);
+  assert.equal(res.requireFace, false);
+  assert.equal(res.requireWifi, false);
+});
+
+test("enrollment stores a template and consumes the one-time token", () => {
+  const ctx = fresh();
+  const token = ctx.createEnrollmentToken("T001");
+  assert.ok(token && token.length >= 6, "a token must be generated");
+  const res = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+  const faces = ctx._sheets.Faces.data;
+  assert.equal(faces.length, 2);
+  assert.equal(faces[1][0], "T001");
+  assert.ok(faces[1][1], "template must be stored");
+
+  const again = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(again.ok, false, "a token must not be reusable");
+});
+
+test("enrollment requires consent and a valid token", () => {
+  const ctx = fresh();
+  const noConsent = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token: "X", consent: false, descriptor: vec(0.1)
+  });
+  assert.equal(noConsent.ok, false);
+  assert.match(noConsent.error, /consent/i);
+
+  const badToken = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token: "NOPE", consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(badToken.ok, false);
+  assert.match(badToken.error, /invalid, expired or already used/i);
+});
+
+test("face gate rejects a mark when no template is enrolled", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /not registered/i);
+});
+
+test("face gate blocks a mark without a descriptor", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /face verification is required/i);
+});
+
+test("face gate rejects a mismatched descriptor", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(1.1)
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /face verification failed/i);
+});
+
+test("face gate allows a matching descriptor and records On time", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+  assert.equal(ctx._sheets.Attendance.data[1][9], "On time");
+});
+
+test("wifi gate is never reported as passed while deferred", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /wi-fi verification is not available/i);
+});
+
+test("wifi check is skipped while REQUIRE_WIFI is off", () => {
+  const res = call(fresh(), { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
+  assert.equal(res.ok, true);
+});
+
+// ---- Backend GPS evidence ---------------------------------------------------
+
+test("GPS outside the college radius is rejected by the backend", () => {
+  const ctx = fresh();
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.72, lng: 75.32, accuracy: 25
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /outside the college campus/i);
+  assert.equal(ctx._sheets.Attendance.data.length, 1, "no row may be written");
+});
+
+test("GPS inside the college radius is accepted", () => {
+  const ctx = fresh();
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7003, lng: 75.3003, accuracy: 25
+  });
+  assert.equal(res.ok, true);
+});
+
+test("missing GPS accuracy is rejected", () => {
+  const ctx = fresh();
+  const res = post(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /accuracy/i);
+});
+
+test("invalid GPS accuracy is rejected", () => {
+  const ctx = fresh();
+  const bad = post(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, accuracy: "not-a-number"
+  });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /invalid/i);
+
+  const negative = post(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, accuracy: -5
+  });
+  assert.equal(negative.ok, false);
+  assert.match(negative.error, /invalid/i);
+});
+
+test("GPS accuracy weaker than the configured maximum is rejected", () => {
+  const ctx = fresh();
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, accuracy: 500
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /too weak/i);
+});
+
+test("GPS accuracy exactly at the configured maximum is accepted", () => {
+  const ctx = fresh();
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, accuracy: 150
+  });
+  assert.equal(res.ok, true);
+});
+
+// ---- Strict face descriptor and template-version validation ----------------
+
+test("descriptor must be exactly 128 finite values in range", () => {
+  const ctx = fresh();
+  const token = ctx.createEnrollmentToken("T001");
+
+  const notArray = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: "nope" });
+  assert.equal(notArray.ok, false);
+
+  const short = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1).slice(0, 127) });
+  assert.equal(short.ok, false);
+
+  const long = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1).concat([0.1]) });
+  assert.equal(long.ok, false);
+
+  const nonFinite = vec(0.1);
+  nonFinite[5] = "abc";
+  const badValue = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: nonFinite });
+  assert.equal(badValue.ok, false);
+
+  const numericString = vec(0.1);
+  numericString[3] = "0.1";
+  const coercible = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: numericString });
+  assert.equal(coercible.ok, false, "descriptor values must be real numbers, not numeric strings");
+
+  const outOfRange = vec(0.1);
+  outOfRange[0] = 1e9;
+  const tooBig = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: outOfRange });
+  assert.equal(tooBig.ok, false);
+
+  // None of the invalid attempts may consume the one-time token.
+  const good = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  assert.equal(good.ok, true);
+});
+
+test("unsupported enrollment template version is rejected", () => {
+  const ctx = fresh();
+  const token = ctx.createEnrollmentToken("T001");
+  const res = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true,
+    descriptor: vec(0.1), templateVersion: "2"
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /unsupported/i);
+
+  const good = call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  assert.equal(good.ok, true, "an unsupported version must not consume the token");
+});
+
+test("an unsupported stored template version blocks attendance", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    ["Teacher ID", "Face Template", "Face Registered At", "Template Version", "Consent At"],
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "9", "2026-10-20 10:00:00"]
+  ]);
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /version/i);
+});
+
+test("an invalid stored template blocks attendance", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    ["Teacher ID", "Face Template", "Face Registered At", "Template Version", "Consent At"],
+    ["T001", JSON.stringify([1, 2, 3]), "2026-10-20 10:00:00", "1", "2026-10-20 10:00:00"]
+  ]);
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /template/i);
+});
+
+test("expired enrollment token is rejected", () => {
+  const ctx = fresh();
+  const token = ctx.createEnrollmentToken("T001");
+  ctx._advance(16 * 60 * 1000);
+  const res = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /invalid, expired or already used/i);
+  assert.equal(ctx._sheets.Faces, undefined, "nothing may be stored");
+});
+
+// ---- Automatic leave trigger -----------------------------------------------
+
+test("createAutoLeaveTrigger is idempotent and targets the right handler", () => {
+  const ctx = fresh();
+  ctx.createAutoLeaveTrigger();
+  ctx.createAutoLeaveTrigger();
+  assert.equal(ctx._triggers.length, 1);
+  assert.equal(ctx._triggers[0].getHandlerFunction(), "autoMarkAbsentAsLeave");
+});
+
+test("automatic leave runs after 3 PM only for absent active teachers", () => {
+  const ctx = fresh({ nowIso: "2026-10-21T16:00:00+05:30" });
+  ctx.autoMarkAbsentAsLeave();
+  const ids = ctx._sheets.Leaves.data.slice(1).map((r) => r[0]).sort();
+  assert.deepEqual(ids, ["T001", "T003"], "active absent teachers only; T002 is inactive");
+});
+
+test("automatic leave does not run during college hours", () => {
+  const ctx = fresh({ nowIso: "2026-10-21T14:00:00+05:30" });
+  ctx.autoMarkAbsentAsLeave();
+  assert.equal(ctx._sheets.Leaves.data.length, 1);
+});
+
+test("automatic leave skips checked-in teachers and existing leave, without overwriting data", () => {
+  const ctx = fresh({
+    nowIso: "2026-10-21T16:00:00+05:30",
+    attendance: [
+      ATTENDANCE_HEADER.slice(),
+      ["T001", "Dr Asha Sharma", "2026-10-21", "09:00:00", "", 32.7, 75.3, "", "", "On time", ""]
+    ],
+    leaves: [
+      ["Teacher ID", "Teacher Name", "Date", "Leave Time", "Marked At"],
+      ["T003", "Ms Chitra Devi", "2026-10-21", "09:00:00", "2026-10-21 09:00:00"]
+    ]
+  });
+  const attendanceBefore = ctx._sheets.Attendance.data[1].slice();
+  ctx.autoMarkAbsentAsLeave();
+  const ids = ctx._sheets.Leaves.data.slice(1).map((r) => r[0]);
+  assert.equal(ids.includes("T001"), false, "a checked-in teacher must not get leave");
+  assert.equal(ids.filter((id) => id === "T003").length, 1, "existing leave must not be duplicated");
+  assert.deepEqual(ctx._sheets.Attendance.data[1], attendanceBefore);
+});
+
+test("automatic leave marks a blank attendance row as Leave", () => {
+  const ctx = fresh({
+    nowIso: "2026-10-21T16:00:00+05:30",
+    attendance: [
+      ATTENDANCE_HEADER.slice(),
+      ["T001", "Dr Asha Sharma", "2026-10-21", "", "", "", "", "", "", "", ""]
+    ]
+  });
+  ctx.autoMarkAbsentAsLeave();
+  const ids = ctx._sheets.Leaves.data.slice(1).map((r) => r[0]);
+  assert.ok(ids.includes("T001"), "an unmarked attendance row must still get leave");
+  assert.equal(ctx._sheets.Attendance.data[1][9], "Leave");
 });

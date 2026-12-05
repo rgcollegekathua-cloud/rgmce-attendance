@@ -2,13 +2,17 @@
 
 Follow these steps in order. No coding is needed. Everything used here is free.
 
+> **Work locally only until each step is verified.** Do not enable face or Wi-Fi
+> verification on the live spreadsheet until it has been tested on a separate test
+> spreadsheet and approved by the administrator.
+
 ## Updating an existing installation
 
 Always update in this order:
 
 1. **Back up the data.** In Google Sheets, use **File → Make a copy** and keep the
-   copy until the update has been tested. Do not edit the live `Attendance` or
-   `Leaves` sheets by hand during the update.
+   copy until the update has been tested. Do not run `setup()` against the live
+   spreadsheet without that backup and administrator approval.
 2. **Update and verify the backend.** Copy the new `apps-script/Code.gs` into the
    Apps Script editor, then create a new deployment version (Step 4). Test the
    `config`, `identify` and `today` actions with a test Teacher ID.
@@ -37,23 +41,52 @@ that the old backend does not provide yet.
 
 ## Step 3 — Connect the spreadsheet
 
-1. In the Apps Script editor, find the function dropdown at the top, choose `setup`.
-2. Click **Run**. Google will ask for permission — click **Review permissions**,
-   choose your account, then **Advanced** > **Go to project (unsafe)** > **Allow**.
-   (The warning appears because the script is your own and unverified — it is safe.)
-3. If asked for a value, paste the spreadsheet ID from Step 1.
-4. Wait for it to finish, then open the spreadsheet again. You should see four
-   sheets: `Teachers`, `Attendance`, `Leaves`, `Config`.
-5. In the `Teachers` sheet, replace the sample row with your real staff:
+### 3a. Create a temporary setup wrapper
+
+Apps Script's **Run** button does **not** prompt for function arguments. A function
+that needs a spreadsheet ID therefore has to be called from a small wrapper:
+
+1. At the very bottom of `Code.gs` in the editor, add:
+
+   ```javascript
+   // Temporary helper - delete after setup succeeds.
+   function runSetup() {
+     setup('YOUR_SPREADSHEET_ID');
+   }
+   ```
+
+2. Replace `YOUR_SPREADSHEET_ID` with the ID copied in Step 1 (keep the quotes).
+3. Save, then choose `runSetup` in the function dropdown and click **Run**.
+4. Google asks for permission — **Review permissions** → choose your account →
+   **Advanced** → **Go to project (unsafe)** → **Allow**. (The warning appears
+   because the script is your own and unverified; it is safe.)
+5. When it finishes, the `Teachers`, `Attendance`, `Leaves`, `Faces` and `Config`
+   sheets exist. Delete the `runSetup` wrapper afterwards if you prefer.
+
+`setup()` is safe to re-run: it only creates missing sheets/rows and never
+overwrites `Teachers`, `Attendance` or `Leaves` data.
+
+### 3b. Enter staff and check the configuration
+
+1. In `Teachers`, replace the sample row with your real staff:
    - `Teacher ID` — e.g. `T001`, `ASHA01` (any code you choose)
    - `Teacher Name` — full name
    - `Active` — `yes` or `no`
-6. In the `Config` sheet, check the college coordinates and the late rule:
-   - `COLLEGE_LAT` and `COLLEGE_LNG` already point at the campus. Find them on
-     Google Maps if you want to correct them: right-click the campus location →
-     the first number is latitude, the second is longitude.
-   - `RADIUS_M` — how far from the campus centre a teacher may stand (200 m).
-   - `MAX_ACCURACY_M` — how precise the phone's GPS must be (250 m).
+2. In `Config`, confirm:
+   - `COLLEGE_LAT` = `32.40467558`, `COLLEGE_LNG` = `75.50894737`
+     (the confirmed campus coordinates; the backend calculates distance itself).
+   - `RADIUS_M` — how far from the campus centre a teacher may stand.
+   - `MAX_ACCURACY_M` — how precise the phone's GPS must be.
+   - `LATE_AFTER` — the on-time/late threshold (default `10:00`).
+   - `REQUIRE_FACE` and `REQUIRE_WIFI` — both must be `no` at this stage.
+
+> **Administrator decision required — radius/accuracy discrepancy.**
+> This guide and the current `CONFIG_DEFAULTS` use **200 m** radius and **250 m**
+> maximum accuracy, while an earlier project configuration used **100 m** and
+> **150 m**. The two values must not be chosen automatically. Confirm the intended
+> production values with the administrator before the first live day. If the
+> `Config` sheet already contains these keys, its existing values are preserved;
+> edit them only after approval.
 
 ## Step 4 — Publish the web app
 
@@ -73,21 +106,33 @@ backend change is not visible on the phones until the redeploy is done.
 response. If the frontend goes live first, **MARK LEAVE** fails and the buttons
 fall back to the phone's clock until the backend catches up.
 
-The new backend also needs the `Leaves` sheet — if it is missing, `setup()` creates
-it automatically the next time you run it. Running `setup()` again is safe: it
-only adds missing sheets and config rows, and it never touches the `Teachers` or
-`Attendance` sheets.
+## Step 5 — Create the automatic Leave trigger
 
-## Step 5 — Connect the frontend
+Teachers who have no check-in and no leave by 3:00 PM IST should be marked
+`Leave` automatically.
+
+1. In the Apps Script editor, choose `createAutoLeaveTrigger` in the function
+   dropdown and click **Run** **once**.
+2. Open the **Triggers** page (clock icon in the left sidebar). Confirm there is
+   exactly one time-driven trigger for `autoMarkAbsentAsLeave` (daily, ~3:01 PM
+   IST).
+3. Running `createAutoLeaveTrigger()` again is safe: it deletes any existing
+   trigger for that function before creating a new one, so duplicates are not
+   created.
+4. The job skips inactive teachers, skips anyone who has already checked in or is
+   already on leave, and never rewrites existing attendance/leave records.
+
+## Step 6 — Connect the frontend
 
 1. Open `docs/app.js` in this repository.
 2. Find the `ENDPOINT` setting near the top and make sure it contains your Web
    app URL:
    `ENDPOINT: "https://script.google.com/macros/s/..../exec"`
-3. Save the file. This URL is public and is not a secret; the spreadsheet stays
+3. Keep `docs/enroll.html` in sync — it has the same endpoint near the top.
+4. Save the files. This URL is public and is not a secret; the spreadsheet stays
    private.
 
-## Step 6 — Publish on GitHub Pages
+## Step 7 — Publish on GitHub Pages
 
 1. Create a free GitHub account / repository (e.g. `rgmce-attendance`) and upload
    this project folder. Only `docs/` and `apps-script/` are needed for the live app.
@@ -99,52 +144,110 @@ only adds missing sheets and config rows, and it never touches the `Teachers` or
    **Important:** the repository must be **public** for free GitHub Pages.
    Nothing secret lives in `docs/` — only the web app URL, which teachers need anyway.
 
-## Step 7 — Test on a real phone
+## Step 8 — Test locally, then on a real phone
 
-1. Open the GitHub Pages link on a phone.
-2. Enter one of the Teacher IDs you created, then confirm the name on the
-   identity screen.
-3. Stand on campus (or set the Config radius large for a first remote test),
-   tap **Check In**, and allow location access.
-4. Check the spreadsheet — a new row should appear with today's date and time.
-   The app should show **Check-in recorded** and update the **Attendance Status**
-   card to **Present**.
-5. Tap **Check Out** later and confirm the same row updates. The app asks for
-   confirmation first.
-6. Tap **Mark Leave** on a day you want to record a leave — no location is
-   needed, but it also has to be done between 8:00 AM and 3:00 PM and is
-   confirmed before it is saved.
-7. Refresh the page. The saved Teacher ID should be verified again and today's
-   status should come back from the spreadsheet.
+Test on a **separate test spreadsheet and a separate Apps Script deployment**
+first. Do **not** enlarge the production radius to test from home; that weakens
+the real campus check. If you need a remote test, point a local copy of `app.js`
+at the test deployment.
 
-The three buttons follow the college hours: before 8:00 AM and after 3:00 PM
-all three are switched off, and they come back the next morning. Once check-in
-is recorded, only **Check Out** stays available. A short note under the status
-card explains the next permitted action or why an action is unavailable.
-Teachers who have no check-in and no leave by 3:00 PM are automatically marked
-**Leave** by the scheduled Apps Script trigger.
+1. Locally, serve `docs/` over `http://localhost` (for example
+   `python -m http.server` inside `docs/`) and confirm the page loads and the
+   config call succeeds. Camera features need a secure context: `localhost` is
+   allowed, and GitHub Pages is HTTPS.
+2. Open the GitHub Pages link (or the test deployment URL) on a phone.
+3. Enter one of the Teacher IDs you created, then confirm the name.
+4. Stand on campus, tap **Check In**, and allow location access.
+5. Check the spreadsheet — a new row appears with today's date/time and a status of
+   **On time** or **Late** (not a generic "Present"). The app shows the same status.
+6. Tap **Check Out** later and confirm the same row updates.
+7. Tap **Mark Leave** on a day you want to record leave — no location needed, but it
+   must be within hours and is confirmed before saving.
 
 ### If something goes wrong on the phone
 
-- **Location permission denied:** allow location access for the site in the
-  browser settings, then tap the action again.
-- **Outside campus or poor GPS accuracy:** move to an open area on campus and
-  try again. The message shows the approximate distance or accuracy.
-- **Campus location could not be loaded:** Check In and Check Out stay disabled
-  and a **Retry location connection** button appears. Mark Leave remains
-  available inside college hours.
-- **Attendance status could not be loaded:** tap **Retry status**. Do not keep
-  tapping the action buttons; the server rejects duplicates in any case.
-- **Slow or failed request:** wait for the progress message to clear, check the
-  mobile data or Wi-Fi connection, and try once more. Never reload the page
-  repeatedly while a request is in progress.
+- **Location permission denied:** allow location access for the site, then retry.
+- **Outside campus or poor GPS accuracy:** move to an open area on campus and try
+  again. The server rejects out-of-radius or weak-accuracy readings with a message.
+- **Campus location could not be loaded:** Check In/Check Out stay disabled and a
+  **Retry location connection** button appears. Leave still works.
+- **Attendance status could not be loaded:** tap **Retry status**.
+- **Slow or failed request:** wait for the progress message to clear and try once.
+
+## Optional — enable face verification
+
+Face verification ships **disabled**. Do not enable it until enrollment works on a
+real phone with a real teacher, and the administrator approves it. `setup()` adds a
+private `Faces` sheet and the new `Config` keys; existing data is untouched.
+
+1. **Face assets are bundled (already in the repo).** `docs/vendor/face-api.js` and
+   `docs/models/*` are version-pinned (`@vladmandic/face-api` 1.7.15, ~8 MB).
+   To refresh them, re-download the same files from the pinned jsDelivr version.
+   `docs/` must stay public so GitHub Pages can serve these files.
+2. **Enroll one teacher while `REQUIRE_FACE = no`:**
+   - In the Apps Script editor add a temporary helper and run it once:
+     `function makeToken() { return createEnrollmentToken('T001'); }`
+   - Copy the returned token. It is valid for **15 minutes** and works **once**.
+   - Open `https://YOUR-SITE/enroll.html`, enter the Teacher ID and token, tick the
+     consent box, and capture the face (one face, then blink).
+   - The template is saved in the private `Faces` sheet.
+3. **Test with the gate off:** check in normally with `REQUIRE_FACE = no`.
+4. **Enable the gate only after successful testing and approval:** set
+   `REQUIRE_FACE = yes` in `Config` (no redeploy needed). Then test:
+   - enrolled face → accepted;
+   - a different face → rejected;
+   - no face / camera denied → rejected.
+5. To re-enroll, generate a new token (old templates are replaced for that teacher).
+
+### Delete a teacher's face template
+
+Delete that teacher's row in the private `Faces` sheet. No raw photographs are kept.
+To turn the feature off entirely, set `REQUIRE_FACE = no` (or delete the `Faces`
+sheet after a backup).
+
+### Consent, access and retention
+
+- **Consent:** the enrollment page records a consent timestamp (`Consent At`) and
+  refuses to save a template unless the consent box is ticked.
+- **Access:** the spreadsheet stays private; the template is never sent to a browser.
+- **Retention:** only the mathematical 128-value template is stored.
+- **Deletion:** removing the `Faces` row removes the biometric data.
+
+### Security limitations (must be communicated)
+
+- Liveness/blink detection runs on the phone and is **not spoof-proof**; a video
+  replay or virtual camera can defeat it.
+- The server only compares a submitted vector with the enrolled template. A direct
+  API caller can submit a fabricated descriptor, so this is **a deterrent and an
+  audit aid, not strong biometric authentication**.
+- Never describe the system to staff as fully secure or spoof-proof.
+
+## GPS limitation (must be communicated)
+
+The backend independently calculates distance with the Haversine formula, rejects
+weak accuracy, and rejects coordinates outside the configured radius. However, the
+coordinates still come from the phone and **can be spoofed**. Treat GPS as a
+deterrent and an audit trail, not proof of physical presence.
+
+## College Wi-Fi verification — not included
+
+Wi-Fi verification is deferred. Browsers cannot read the SSID, and a GitHub Pages
+site cannot call a local HTTP service (mixed content / private-network rules).
+Reliable verification needs an on-campus device with a trusted HTTPS certificate and
+split-horizon DNS.
+
+- Keep `REQUIRE_WIFI = no`.
+- If it is accidentally set to `yes`, the backend **rejects** marks with a clear
+  "Wi-Fi verification is not available" message. It never silently passes.
+- Do not attempt unreliable browser-based SSID detection.
 
 ## Ongoing tasks (the admin's routine)
 
 - Add/remove staff and flip `Active` to `no` in the `Teachers` sheet.
-- Adjust `RADIUS_M`, `MAX_ACCURACY_M`, `LATE_AFTER`, or the coordinates in the
-  `Config` sheet any time — changes take effect immediately, no redeploy needed.
+- Adjust `RADIUS_M`, `MAX_ACCURACY_M`, `LATE_AFTER`, or the coordinates in
+  `Config` only after approval — changes take effect immediately, no redeploy.
 - To fix a wrong entry, edit the cell in the `Attendance` sheet directly.
-- A leave can only be recorded between 8:00 AM and 3:00 PM. For a leave that was
-  missed, add the row to the `Leaves` sheet by hand:
+- A missed leave can be added by hand to the `Leaves` sheet:
   `Teacher ID | Teacher Name | Date | Leave Time | Marked At`.
+- Keep a routine backup (File → Make a copy) and verify the `autoMarkAbsentAsLeave`
+  trigger is still listed on the Triggers page.

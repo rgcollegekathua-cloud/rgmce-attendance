@@ -7,7 +7,7 @@
  * ============================================================ */
 
 var CONFIG = {
-  ENDPOINT: "https://script.google.com/macros/s/AKfycbzm799e-F02_iS1dKRB54tygo93G58Qmcjb8SZXkM_Pdpdbo_2Hfvmsrs1FisodaRJH/exec",
+  ENDPOINT: "https://script.google.com/macros/s/AKfycbw7yrGHk_4FXOO7VZq9rLTixSqbJFHHzxDlz3V1fuH12MBQ2JcLfaqSk5Mq348BJBgX/exec",
   GPS_TIMEOUT_MS: 20000,
   GPS_HIGH_ACCURACY: true,
   STORAGE_KEY: "rgmce_teacher_id",
@@ -15,7 +15,10 @@ var CONFIG = {
   // and Leave are only available inside this window.
   WINDOW_START_MINUTES: 480,
   WINDOW_END_MINUTES: 900,
-  REFRESH_MS: 60000
+  REFRESH_MS: 60000,
+  // Reserved for a future on-campus Wi-Fi verifier (deferred). Leave empty
+  // until that infrastructure exists. See DEPLOYMENT.md.
+  WIFI_VERIFIER_URL: ""
 };
 
 var state = {
@@ -109,7 +112,10 @@ function loadServerConfig() {
       lat: Number(data.collegeLat),
       lng: Number(data.collegeLng),
       radiusM: Number(data.radiusM),
-      maxAccuracyM: Number(data.maxAccuracyM) || 150
+      maxAccuracyM: Number(data.maxAccuracyM) || 150,
+      requireFace: data.requireFace === true,
+      requireWifi: data.requireWifi === true,
+      faceMatchThreshold: Number(data.faceMatchThreshold) || 0.6
     };
     if (isNaN(cfg.lat) || isNaN(cfg.lng)) {
       throw new Error("College coordinates are not configured on the server.");
@@ -232,7 +238,7 @@ function formatTimeToAmPm(timeStr) {
     var ampm = h >= 12 ? "PM" : "AM";
     var h12 = h % 12;
     if (h12 === 0) h12 = 12;
-    return h12 + ":" + String(min).padStart(2, '0') + " " + ampm;
+    return String(h12).padStart(2, '0') + ":" + String(min).padStart(2, '0') + " " + ampm;
   }
   var m = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(s);
   if (!m) return s;
@@ -241,7 +247,7 @@ function formatTimeToAmPm(timeStr) {
   var ampm2 = hh >= 12 ? "PM" : "AM";
   var h122 = hh % 12;
   if (h122 === 0) h122 = 12;
-  return h122 + ":" + String(mm).padStart(2, '0') + " " + ampm2;
+  return String(h122).padStart(2, '0') + ":" + String(mm).padStart(2, '0') + " " + ampm2;
 }
 
 function renderToday(data){
@@ -257,20 +263,25 @@ function renderToday(data){
     return;
   }
   if(!data.arrivalTime){
-    statusValue.textContent='Not Marked';
+    statusValue.textContent='Not marked';
     arrivalEl.textContent='-';
     departureEl.textContent='-';
     return;
   }
   arrivalEl.textContent=formatTimeToAmPm(data.arrivalTime)||'-';
   departureEl.textContent=formatTimeToAmPm(data.departureTime)||'-';
-  if(data.departureTime){
-    statusValue.textContent='Present';
-    statusValue.classList.add('done');
+  // Show the status the backend actually stored (On time / Late). Only very old
+  // rows with no status fall back to a neutral label.
+  var statusText = data.status ? String(data.status).trim() : '';
+  var statusKey = statusText.toLowerCase();
+  if(statusKey === 'on time' || statusKey === 'late'){
+    statusValue.textContent=(statusKey === 'late' ? 'Late' : 'On time');
+    statusValue.classList.add(statusKey === 'late' ? 'late' : 'on-time');
   } else {
     statusValue.textContent='Present';
     statusValue.classList.add('on-time');
   }
+  if(data.departureTime) statusValue.classList.add('done');
 }
 
 
@@ -349,6 +360,224 @@ function checkLocation(coords) {
   return d;
 }
 
+/* ============================================================
+ * Face verification (client side).
+ *
+ * SECURITY NOTE: liveness detection runs on the phone and cannot be trusted
+ * by the server. The server only compares the 128-D descriptor against the
+ * enrolled template. This is a deterrent and an audit trail, NOT strong
+ * authentication and NOT spoof-proof. See DEPLOYMENT.md.
+ * ============================================================ */
+var FACE = {
+  loaded: false,
+  loading: null,
+  libUrl: "vendor/face-api.js",
+  modelUrl: "models"
+};
+
+function faceStatus(text) {
+  var el = document.getElementById("face-status");
+  if (el) el.textContent = text;
+}
+
+function showFaceOverlay(show) {
+  var el = document.getElementById("face-overlay");
+  if (el) el.classList.toggle("hidden", !show);
+}
+
+function loadFaceApi() {
+  if (FACE.loaded) return Promise.resolve();
+  if (FACE.loading) return FACE.loading;
+  FACE.loading = new Promise(function (resolve, reject) {
+    if (typeof document === "undefined" || !document.createElement) {
+      reject(new Error("Face verification is unavailable in this browser."));
+      return;
+    }
+    function fail(message) {
+      FACE.loading = null; // allow a later retry to try again
+      reject(new Error(message));
+    }
+    var script = document.createElement("script");
+    script.src = FACE.libUrl;
+    script.async = true;
+    script.onload = function () {
+      if (typeof faceapi === "undefined") {
+        fail("Face model library failed to initialise.");
+        return;
+      }
+      faceapi.nets.tinyFaceDetector.loadFromUri(FACE.modelUrl)
+        .then(function () { return faceapi.nets.faceLandmark68Net.loadFromUri(FACE.modelUrl); })
+        .then(function () { return faceapi.nets.faceRecognitionNet.loadFromUri(FACE.modelUrl); })
+        .then(function () { FACE.loaded = true; resolve(); })
+        .catch(function () {
+          fail("Face models are not installed. Please contact the administrator.");
+        });
+    };
+    script.onerror = function () {
+      fail("Face model library could not be loaded. Please contact the administrator.");
+    };
+    document.head.appendChild(script);
+  });
+  return FACE.loading;
+}
+
+function eyeAspectRatio(pts) {
+  function d(a, b) {
+    var dx = a.x - b.x, dy = a.y - b.y;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+  var v1 = d(pts[1], pts[5]);
+  var v2 = d(pts[2], pts[4]);
+  var h = d(pts[0], pts[3]);
+  if (!h) return 0;
+  return (v1 + v2) / (2 * h);
+}
+
+function captureFaceDescriptor(video, session) {
+  return new Promise(function (resolve, reject) {
+    var start = Date.now();
+    var eyesClosed = false;
+    var blinked = false;
+    var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+
+    function stop(err, descriptor) {
+      if (session.done) return;
+      session.done = true;
+      if (err) reject(err); else resolve(descriptor);
+    }
+
+    function tick() {
+      if (session.done) return;
+      if (Date.now() - start > 20000) {
+        stop(new Error("Face verification timed out. Please try again."));
+        return;
+      }
+      faceapi.detectAllFaces(video, options).withFaceLandmarks()
+        .then(function (results) {
+          if (!results || results.length === 0) {
+            faceStatus("No face detected. Move closer and face the camera.");
+            setTimeout(tick, 350);
+            return;
+          }
+          if (results.length > 1) {
+            faceStatus("Multiple faces detected. Only you should be visible.");
+            setTimeout(tick, 350);
+            return;
+          }
+          faceStatus(blinked ? "Checking identity..." : "Face detected. Please blink.");
+          var lm = results[0].landmarks;
+          var ear = (eyeAspectRatio(lm.getLeftEye()) + eyeAspectRatio(lm.getRightEye())) / 2;
+          if (ear < 0.20) eyesClosed = true;
+          else if (eyesClosed && ear > 0.25) blinked = true;
+
+          if (!blinked) {
+            setTimeout(tick, 350);
+            return;
+          }
+          faceapi.detectSingleFace(video, options).withFaceLandmarks().withFaceDescriptor()
+            .then(function (single) {
+              if (!single) {
+                faceStatus("Face lost. Hold still.");
+                setTimeout(tick, 350);
+                return;
+              }
+              stop(null, Array.prototype.slice.call(single.descriptor));
+            })
+            .catch(function () { setTimeout(tick, 350); });
+        })
+        .catch(function () {
+          faceStatus("Face model error. Retrying...");
+          setTimeout(tick, 500);
+        });
+    }
+    tick();
+  });
+}
+
+function openFaceCamera() {
+  return new Promise(function (resolve, reject) {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      reject(new Error("This browser cannot access the camera."));
+      return;
+    }
+    var video = document.getElementById("face-video");
+    if (!video) {
+      reject(new Error("Camera view is not available."));
+      return;
+    }
+    var session = { done: false };
+    var stream = null;
+
+    function cleanup() {
+      if (stream) {
+        stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { /* ignore */ } });
+      }
+      try { video.pause(); } catch (e) { /* ignore */ }
+      video.srcObject = null;
+      showFaceOverlay(false);
+    }
+    function finish(err, descriptor) {
+      if (session.done) return;
+      session.done = true;
+      cleanup();
+      if (err) reject(err); else resolve(descriptor);
+    }
+
+    var cancel = document.getElementById("face-retry");
+    if (cancel) cancel.onclick = function () { finish(new Error("Face verification cancelled.")); };
+
+    showFaceOverlay(true);
+    faceStatus("Camera ready");
+    navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      audio: false
+    }).then(function (s) {
+      stream = s;
+      video.srcObject = s;
+      return video.play();
+    }).then(function () {
+      faceStatus("Look at the camera");
+      return captureFaceDescriptor(video, session);
+    }).then(function (descriptor) {
+      finish(null, descriptor);
+    }).catch(function (err) {
+      var msg = "Could not open the camera.";
+      if (err && (err.name === "NotAllowedError" || err.name === "SecurityError")) {
+        msg = "Camera permission was denied. Please allow camera access and retry.";
+      } else if (err && err.name === "NotFoundError") {
+        msg = "No camera was found on this device.";
+      } else if (err && err.message) {
+        msg = err.message;
+      }
+      finish(new Error(msg));
+    });
+  });
+}
+
+function verifyFace() {
+  return loadFaceApi().then(openFaceCamera);
+}
+
+// Extensible hook for a future on-campus Wi-Fi verifier. Today it is deferred:
+// CONFIG.WIFI_VERIFIER_URL is empty and REQUIRE_WIFI stays "no" on the server.
+function verifyCollegeWifi(cfg) {
+  if (!cfg || !cfg.requireWifi) return Promise.resolve(true);
+  if (!CONFIG.WIFI_VERIFIER_URL) {
+    return Promise.reject(new Error("College Wi-Fi verification is not configured yet."));
+  }
+  return fetch(CONFIG.WIFI_VERIFIER_URL, { method: "GET", cache: "no-store" })
+    .then(function (res) {
+      if (!res.ok) throw new Error("College Wi-Fi verification failed.");
+      return res.json();
+    })
+    .then(function (data) {
+      if (!data || data.network !== "rgmce") {
+        throw new Error("Please connect to RGMCE College Wi-Fi to mark your attendance.");
+      }
+      return true;
+    });
+}
+
 function markAttendance(type) {
   if (state.busy || !state.teacher) return;
   if (type === "departure") {
@@ -362,19 +591,35 @@ function markAttendance(type) {
   }
   state.busy = true;
   updateActionButtons(state.todayData);
-  showMessage("Getting your location...", "info");
+  showMessage("Preparing verification...", "info");
 
   loadServerConfig()
-    .then(getPosition)
-    .then(function (coords) {
-      checkLocation(coords);
-      return callBackend({
-        action: "mark",
-        teacherId: state.teacher.teacherId,
-        type: type,
-        lat: coords.lat,
-        lng: coords.lng,
-        accuracy: coords.accuracy
+    .then(function (cfg) {
+      if (!cfg.requireFace) return { cfg: cfg, descriptor: null };
+      showMessage("Verifying your face...", "info");
+      return verifyFace().then(function (descriptor) {
+        return { cfg: cfg, descriptor: descriptor };
+      });
+    })
+    .then(function (ctx) {
+      if (!ctx.cfg.requireWifi) return ctx;
+      showMessage("Checking college Wi-Fi...", "info");
+      return verifyCollegeWifi(ctx.cfg).then(function () { return ctx; });
+    })
+    .then(function (ctx) {
+      showMessage("Getting your location...", "info");
+      return getPosition().then(function (coords) {
+        checkLocation(coords);
+        var payload = {
+          action: "mark",
+          teacherId: state.teacher.teacherId,
+          type: type,
+          lat: coords.lat,
+          lng: coords.lng,
+          accuracy: coords.accuracy
+        };
+        if (ctx.descriptor) payload.descriptor = ctx.descriptor;
+        return callBackend(payload);
       });
     })
     .then(function (data) {
@@ -537,6 +782,16 @@ function boot() {
 
 document.addEventListener("DOMContentLoaded", init);
 
+function setActionNote(text){
+  var el=document.getElementById('action-note');
+  if(el) el.textContent=text||'';
+}
+
+function setWindowStatus(open){
+  var el=document.getElementById('window-status');
+  if(el) el.textContent=open?'Open now':'Closed';
+}
+
 function updateActionButtons(data){
   var btnArr=document.getElementById('btn-arrival');
   var btnDep=document.getElementById('btn-departure');
@@ -553,10 +808,26 @@ function updateActionButtons(data){
   var hasArrival=!!(d.arrivalTime&&String(d.arrivalTime).trim());
   var hasDeparture=!!(d.departureTime&&String(d.departureTime).trim());
   var locationKnown=!state.configError;
-  if(d.leave){btnArr.disabled=true;btnDep.disabled=true;btnLeave.disabled=true;return;}
-  if(hasArrival&&hasDeparture){btnArr.disabled=true;btnDep.disabled=true;btnLeave.disabled=true;return;}
-  if(hasArrival&&!hasDeparture){btnArr.disabled=true;btnLeave.disabled=true;btnDep.disabled=!open||!locationKnown;return;}
-  btnArr.disabled=!open||!locationKnown;btnDep.disabled=true;btnLeave.disabled=!open;
+  var note='';
+  setWindowStatus(open);
+  if(d.leave){
+    btnArr.disabled=true;btnDep.disabled=true;btnLeave.disabled=true;
+    note='Leave is recorded for today. Attendance is closed.';
+  } else if(hasArrival&&hasDeparture){
+    btnArr.disabled=true;btnDep.disabled=true;btnLeave.disabled=true;
+    note='Attendance is complete for today.';
+  } else if(hasArrival&&!hasDeparture){
+    btnArr.disabled=true;btnLeave.disabled=true;btnDep.disabled=!open||!locationKnown;
+    if(!open) note='Attendance is open between 8:00 AM and 3:00 PM IST.';
+    else if(!locationKnown) note='Campus location is unavailable. Check Out is disabled; Leave still works.';
+    else note='Mark Departure before 3:00 PM.';
+  } else {
+    btnArr.disabled=!open||!locationKnown;btnDep.disabled=true;btnLeave.disabled=!open;
+    if(!open) note='Attendance is open between 8:00 AM and 3:00 PM IST.';
+    else if(!locationKnown) note='Campus location is unavailable. Check In is disabled; Leave still works.';
+    else note='Mark Arrival to begin today\'s attendance.';
+  }
+  setActionNote(note);
 }
 
 function attendanceOpenFallback(){

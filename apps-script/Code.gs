@@ -17,17 +17,37 @@ var SHEET_TEACHERS = "Teachers";
 var SHEET_ATTENDANCE = "Attendance";
 var SHEET_CONFIG = "Config";
 var SHEET_LEAVE = "Leaves";
+var SHEET_FACES = "Faces";
 var LOCK_WAIT_MS = 10000;
 
+// Face templates: only this version is understood. Older/newer versions must
+// be re-enrolled rather than silently accepted.
+var FACE_TEMPLATE_VERSION = "1";
+var DESCRIPTOR_LENGTH = 128;
+// face-api.js descriptors are small floats. Reject fabricated/huge values.
+var DESCRIPTOR_ABS_LIMIT = 10;
+var EARTH_RADIUS_M = 6371000;
+
 var CONFIG_DEFAULTS = [
-  ["COLLEGE_LAT", 32.4017359985446],
-  ["COLLEGE_LNG", 75.5026562104331],
+  ["COLLEGE_LAT", 32.40467558],
+  ["COLLEGE_LNG", 75.50894737],
   ["RADIUS_M", 200],
   ["LATE_AFTER", "10:00"],
-  ["MAX_ACCURACY_M", 250]
+  ["MAX_ACCURACY_M", 250],
+  // Verification flags. Both stay "no" until enrollment and testing are done.
+  ["REQUIRE_FACE", "no"],
+  ["REQUIRE_WIFI", "no"],
+  // Euclidean distance between two 128-D face descriptors. face-api.js treats
+  // <= 0.6 as the same person; lower is stricter.
+  ["FACE_MATCH_THRESHOLD", 0.6],
+  // Reserved for a future on-campus Wi-Fi verifier. Unused while deferred.
+  ["WIFI_TOKEN_TTL_S", 120]
 ];
 
 var HEADERS_TEACHERS = ["Teacher ID", "Teacher Name", "Active"];
+var HEADERS_FACES = [
+  "Teacher ID", "Face Template", "Face Registered At", "Template Version", "Consent At"
+];
 var HEADERS_ATTENDANCE = [
   "Teacher ID", "Teacher Name", "Date", "Arrival Time", "Departure Time",
   "Arrival Latitude", "Arrival Longitude", "Departure Latitude", "Departure Longitude",
@@ -55,6 +75,7 @@ function doPost(e) {
     if (payload.action === "today") return jsonOut_(handleToday_(payload));
     if (payload.action === "mark") return jsonOut_(handleMark_(payload));
     if (payload.action === "leave") return jsonOut_(handleLeave_(payload));
+    if (payload.action === "enrollFace") return jsonOut_(handleEnrollFace_(payload));
     return jsonOut_({ ok: false, error: "Unknown action." });
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
@@ -71,6 +92,7 @@ function setup(spreadsheetId) {
   var teachers = ensureSheet_(ss, SHEET_TEACHERS, HEADERS_TEACHERS);
   ensureSheet_(ss, SHEET_ATTENDANCE, HEADERS_ATTENDANCE);
   ensureSheet_(ss, SHEET_LEAVE, HEADERS_LEAVE);
+  ensureSheet_(ss, SHEET_FACES, HEADERS_FACES);
   var config = ensureSheet_(ss, SHEET_CONFIG, ["Key", "Value"]);
 
   if (teachers.getLastRow() < 2) {
@@ -88,7 +110,10 @@ function handleConfig_() {
     collegeLng: cfg.COLLEGE_LNG,
     radiusM: cfg.RADIUS_M,
     lateAfter: minutesToTime_(minutesOfDay_(cfg.LATE_AFTER)),
-    maxAccuracyM: cfg.MAX_ACCURACY_M
+    maxAccuracyM: cfg.MAX_ACCURACY_M,
+    requireFace: isYes_(cfg.REQUIRE_FACE),
+    requireWifi: isYes_(cfg.REQUIRE_WIFI),
+    faceMatchThreshold: Number(cfg.FACE_MATCH_THRESHOLD) || 0.6
   };
 }
 
@@ -174,6 +199,10 @@ function handleMark_(payload) {
   if (!teacher) return { ok: false, error: "Teacher ID not found. Please check the ID and try again." };
   if (!teacher.active) return { ok: false, error: "This Teacher ID is inactive. Please contact the college administrator." };
 
+  var cfg = readConfig_();
+  var evidence = verifyMarkEvidence_(teacherId, payload, cfg);
+  if (!evidence.ok) return evidence;
+
   var sheet = attendanceSheet_();
   var leaveSheet = leaveSheet_();
   var today = todayStr_();
@@ -188,6 +217,7 @@ function handleMark_(payload) {
   var row = findAttendanceRow_(sheet, teacherId, today);
 
   if (type === "arrival") {
+    var arrivalStatus = statusFor_(timeStr, cfg.LATE_AFTER);
     if (row > 0) {
       var existingArr = sheet.getRange(row, 4).getValue();
       if (emptyToNull_(existingArr)) {
@@ -196,14 +226,14 @@ function handleMark_(payload) {
       sheet.getRange(row, 4).setValue(timeStr);
       sheet.getRange(row, 6).setValue(coords.lat);
       sheet.getRange(row, 7).setValue(coords.lng);
-      sheet.getRange(row, 10).setValue("Present");
-      return { ok: true, type: "arrival", time: timeStr, date: today };
+      sheet.getRange(row, 10).setValue(arrivalStatus);
+      return { ok: true, type: "arrival", time: timeStr, date: today, status: arrivalStatus };
     }
     sheet.appendRow([
       teacher.teacherId, teacher.name, today, timeStr, "",
-      coords.lat, coords.lng, "", "", "Present", ""
+      coords.lat, coords.lng, "", "", arrivalStatus, ""
     ]);
-    return { ok: true, type: "arrival", time: timeStr, date: today };
+    return { ok: true, type: "arrival", time: timeStr, date: today, status: arrivalStatus };
   }
 
   if (row < 0) {
@@ -279,6 +309,190 @@ function handleLeave_(payload) {
     sheet.getRange(attRow, 10).setValue("Leave");
   }
   return { ok: true, type: "leave", time: timeStr, date: today };
+}
+
+function isYes_(value) {
+  if (value === true || value === 1) return true;
+  var s = String(value == null ? "" : value).trim().toLowerCase();
+  return s === "yes" || s === "true" || s === "1" || s === "on";
+}
+
+function facesSheet_() {
+  var ss = getSheet_();
+  var sheet = ss.getSheetByName(SHEET_FACES);
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_FACES);
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow(HEADERS_FACES);
+      sheet.setFrozenRows(1);
+    }
+  }
+  return sheet;
+}
+
+function readFaceTemplate_(teacherId) {
+  var sheet;
+  try { sheet = facesSheet_(); } catch (e) { return null; }
+  var last = sheet.getLastRow();
+  if (last < 2) return null;
+  var rows = sheet.getRange(2, 1, last - 1, HEADERS_FACES.length).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (normalizeId_(rows[i][0]) !== teacherId) continue;
+    var raw = rows[i][1];
+    if (raw == null || raw === "") return null;
+    var descriptor;
+    if (Object.prototype.toString.call(raw) === "[object Array]") {
+      descriptor = raw;
+    } else {
+      try { descriptor = JSON.parse(String(raw)); } catch (e2) { return null; }
+    }
+    var version = String(rows[i][3] == null ? "" : rows[i][3]).trim();
+    return {
+      descriptor: descriptor,
+      version: version || FACE_TEMPLATE_VERSION,
+      registeredAt: rows[i][2]
+    };
+  }
+  return null;
+}
+
+function normalizeDescriptor_(value) {
+  if (!value) return null;
+  var arr = value;
+  if (typeof value === "string") {
+    try { arr = JSON.parse(value); } catch (e) { return null; }
+  }
+  if (!Array.isArray(arr) || arr.length !== DESCRIPTOR_LENGTH) return null;
+  var out = [];
+  for (var i = 0; i < DESCRIPTOR_LENGTH; i++) {
+    var n = arr[i];
+    if (typeof n !== "number" || !isFinite(n)) return null;
+    if (n < -DESCRIPTOR_ABS_LIMIT || n > DESCRIPTOR_ABS_LIMIT) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+function euclideanDistance_(a, b) {
+  if (!a || !b || a.length !== b.length || !a.length) return null;
+  var sum = 0;
+  for (var i = 0; i < a.length; i++) {
+    var d = Number(a[i]) - Number(b[i]);
+    sum += d * d;
+  }
+  return Math.sqrt(sum);
+}
+
+// Server-side check of the evidence the client sends with a mark request.
+// NOTE: liveness happens on the phone and cannot be verified here. This only
+// compares a descriptor vector against the enrolled template. It is a deterrent
+// and an audit trail, not strong authentication.
+function verifyMarkEvidence_(teacherId, payload, cfg) {
+  // GPS evidence is always required, independent of the face/Wi-Fi flags.
+  var gps = verifyGpsEvidence_(payload, cfg);
+  if (!gps.ok) return gps;
+
+  if (isYes_(cfg.REQUIRE_FACE)) {
+    var stored = readFaceTemplate_(teacherId);
+    if (!stored || !stored.descriptor) {
+      return { ok: false, code: "FACE_NOT_ENROLLED", error: "Your face is not registered yet. Please contact the administrator to enroll." };
+    }
+    if (String(stored.version) !== FACE_TEMPLATE_VERSION) {
+      return { ok: false, code: "FACE_TEMPLATE_UNSUPPORTED", error: "Your face template is an unsupported version. Please ask the administrator to re-enroll your face." };
+    }
+    var template = normalizeDescriptor_(stored.descriptor);
+    if (!template) {
+      return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
+    }
+    var probe = normalizeDescriptor_(payload.descriptor);
+    if (!probe) {
+      return { ok: false, code: "FACE_REQUIRED", error: "Face verification is required. Please try again." };
+    }
+    var distance = euclideanDistance_(template, probe);
+    var threshold = Number(cfg.FACE_MATCH_THRESHOLD);
+    if (isNaN(threshold) || threshold <= 0) threshold = 0.6;
+    if (distance == null || distance > threshold) {
+      return { ok: false, code: "FACE_MISMATCH", error: "Face verification failed. Please try again." };
+    }
+  }
+  if (isYes_(cfg.REQUIRE_WIFI)) {
+    // Wi-Fi verification is deliberately deferred until an on-campus verifier
+    // exists. Never pretend it passed.
+    return { ok: false, code: "WIFI_NOT_CONFIGURED", error: "Wi-Fi verification is not available yet. Please contact the administrator." };
+  }
+  return { ok: true };
+}
+
+function consumeEnrollmentToken_(token, teacherId) {
+  if (!token) return false;
+  try {
+    var cache = CacheService.getScriptCache();
+    var key = "ENROLL_" + String(token).trim();
+    var bound = cache.get(key);
+    if (!bound) return false;
+    if (normalizeId_(bound) !== teacherId) return false;
+    cache.remove(key);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function handleEnrollFace_(payload) {
+  var teacherId = normalizeId_(payload.teacherId);
+  if (!teacherId) return { ok: false, error: "Please provide the Teacher ID." };
+  var teacher = findTeacher_(teacherId);
+  if (!teacher) return { ok: false, error: "Teacher ID not found." };
+  if (!teacher.active) return { ok: false, error: "This Teacher ID is inactive." };
+  if (payload.consent !== true) {
+    return { ok: false, error: "Consent is required before face registration." };
+  }
+  var descriptor = normalizeDescriptor_(payload.descriptor);
+  if (!descriptor) {
+    return { ok: false, code: "INVALID_DESCRIPTOR", error: "A valid 128-value face capture was not received." };
+  }
+  var requestedVersion = String(
+    payload.templateVersion == null || payload.templateVersion === ""
+      ? FACE_TEMPLATE_VERSION
+      : payload.templateVersion
+  ).trim();
+  if (requestedVersion !== FACE_TEMPLATE_VERSION) {
+    return { ok: false, code: "FACE_TEMPLATE_UNSUPPORTED", error: "Unsupported face template version. Please refresh the enrollment page and try again." };
+  }
+  if (!consumeEnrollmentToken_(payload.token, teacherId)) {
+    return { ok: false, error: "This enrollment link is invalid, expired or already used." };
+  }
+  var sheet = facesSheet_();
+  var now = new Date();
+  var stamp = Utilities.formatDate(now, TIMEZONE, "yyyy-MM-dd HH:mm:ss");
+  var version = FACE_TEMPLATE_VERSION;
+  var template = JSON.stringify(descriptor);
+  var last = sheet.getLastRow();
+  var found = -1;
+  if (last >= 2) {
+    var ids = sheet.getRange(2, 1, last - 1, 1).getValues();
+    for (var i = 0; i < ids.length; i++) {
+      if (normalizeId_(ids[i][0]) === teacherId) { found = i + 2; break; }
+    }
+  }
+  if (found > 0) {
+    sheet.getRange(found, 1, 1, HEADERS_FACES.length).setValues([[teacherId, template, stamp, version, stamp]]);
+  } else {
+    sheet.appendRow([teacherId, template, stamp, version, stamp]);
+  }
+  return { ok: true, teacherId: teacherId, registeredAt: stamp };
+}
+
+// Run this from the Apps Script editor to create a one-time enrollment token.
+function createEnrollmentToken(teacherId) {
+  var id = normalizeId_(teacherId);
+  if (!id) throw new Error("Pass a Teacher ID, e.g. createEnrollmentToken('T001').");
+  var teacher = findTeacher_(id);
+  if (!teacher) throw new Error("Teacher " + id + " was not found in the Teachers sheet.");
+  var cache = CacheService.getScriptCache();
+  var token = Utilities.getUuid().replace(/-/g, "").slice(0, 12).toUpperCase();
+  cache.put("ENROLL_" + token, id, 900);
+  return token;
 }
 
 function getSheet_() {
@@ -432,11 +646,74 @@ function normalizeId_(value) {
 }
 
 function validateCoords_(lat, lng) {
+  // Treat missing values as invalid before Number() can turn null/"" into 0.
+  if (lat === "" || lat == null || lng === "" || lng == null) return null;
   var la = Number(lat);
   var lo = Number(lng);
   if (isNaN(la) || isNaN(lo)) return null;
   if (la < -90 || la > 90 || lo < -180 || lo > 180) return null;
   return { lat: la, lng: lo };
+}
+
+// Great-circle distance in metres. The backend calculates this itself so a
+// client cannot skip the radius check by only pretending to be near campus.
+function haversineMeters_(lat1, lng1, lat2, lng2) {
+  var toRad = Math.PI / 180;
+  var dLat = (lat2 - lat1) * toRad;
+  var dLng = (lng2 - lng1) * toRad;
+  var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) *
+    Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  var c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return EARTH_RADIUS_M * c;
+}
+
+// Server-side GPS evidence check. Client GPS can still be spoofed, so this is a
+// deterrent and audit trail, not proof the teacher was physically on campus.
+function verifyGpsEvidence_(payload, cfg) {
+  var coords = validateCoords_(payload.lat, payload.lng);
+  if (!coords) {
+    return { ok: false, code: "INVALID_COORDS", error: "Unable to verify your location reading. Please try again." };
+  }
+
+  var rawAccuracy = payload.accuracy;
+  if (rawAccuracy === "" || rawAccuracy == null) {
+    return { ok: false, code: "GPS_ACCURACY_REQUIRED", error: "Your GPS accuracy was not sent. Please enable location services and try again." };
+  }
+  var accuracy = Number(rawAccuracy);
+  if (!isFinite(accuracy) || accuracy <= 0) {
+    return { ok: false, code: "GPS_ACCURACY_INVALID", error: "Your GPS accuracy reading is invalid. Please try again." };
+  }
+  var maxAccuracy = Number(cfg.MAX_ACCURACY_M);
+  if (!isFinite(maxAccuracy) || maxAccuracy <= 0) maxAccuracy = 150;
+  if (accuracy > maxAccuracy) {
+    return {
+      ok: false,
+      code: "GPS_ACCURACY_TOO_LOW",
+      error: "Your GPS signal is too weak (" + Math.round(accuracy) + " m). Move to an open area with a clear view of the sky and try again."
+    };
+  }
+
+  var collegeLat = Number(cfg.COLLEGE_LAT);
+  var collegeLng = Number(cfg.COLLEGE_LNG);
+  if (!isFinite(collegeLat) || !isFinite(collegeLng)) {
+    return { ok: false, code: "CAMPUS_NOT_CONFIGURED", error: "The college location is not configured. Please contact the administrator." };
+  }
+  var radius = Number(cfg.RADIUS_M);
+  if (!isFinite(radius) || radius <= 0) radius = 100;
+
+  var distance = haversineMeters_(coords.lat, coords.lng, collegeLat, collegeLng);
+  if (!isFinite(distance)) {
+    return { ok: false, code: "CAMPUS_NOT_CONFIGURED", error: "The college location is not configured. Please contact the administrator." };
+  }
+  if (distance > radius) {
+    return {
+      ok: false,
+      code: "OUTSIDE_CAMPUS",
+      error: "You are outside the college campus (" + Math.round(distance) + " m from the college). Attendance can only be marked on campus."
+    };
+  }
+  return { ok: true, distanceM: Math.round(distance) };
 }
 
 function statusFor_(arrivalTime, lateAfter) {
@@ -550,7 +827,8 @@ function parsePayload_(e) {
 /**
  * Creates a time-driven trigger to automatically mark teachers as Leave
  * if they haven't marked arrival/departure by 3:00 PM.
- * Run this once from the Apps Script editor after setup().
+ * Run this once from the Apps Script editor after setup(). Re-running is safe:
+ * it removes any earlier trigger for this job first, so no duplicates are made.
  */
 function createAutoLeaveTrigger() {
   // Remove existing triggers for this function
@@ -560,7 +838,7 @@ function createAutoLeaveTrigger() {
       ScriptApp.deleteTrigger(triggers[i]);
     }
   }
-  // Create trigger at 3:00 PM IST daily
+  // Create trigger just after 3:00 PM IST daily
   ScriptApp.newTrigger("autoMarkAbsentAsLeave")
     .timeBased()
     .everyDays(1)
@@ -625,6 +903,7 @@ function autoMarkAbsentAsLeave() {
           leaveSheet = leaveSheet_();
           leaveSheet.appendRow([teacherId, teacherName2, today, timeStr, markedAt]);
         }
+        attendanceSheet.getRange(attRow, 10).setValue("Leave");
         continue;
       }
 
@@ -635,10 +914,6 @@ function autoMarkAbsentAsLeave() {
       } catch (e) {
         leaveSheet = leaveSheet_();
         leaveSheet.appendRow([teacherId, teacherName, today, timeStr, markedAt]);
-      }
-      // If attendance row exists, mark status as Leave
-      if (attRow >= 0) {
-        attendanceSheet.getRange(attRow, 10).setValue("Leave");
       }
     }
   } finally {

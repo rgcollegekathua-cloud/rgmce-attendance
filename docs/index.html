@@ -32,7 +32,6 @@
           autocomplete="off"
           spellcheck="false"
           required
-          placeholder=""
         />
         <button type="submit" id="id-submit" class="btn btn-primary">Continue</button>
       </form>
@@ -68,6 +67,9 @@
         </dl>
       </div>
 
+      <p class="action-note" id="action-note"></p>
+      <p class="window-status" id="window-status"></p>
+
       <button id="btn-arrival" class="btn btn-arrival">CHECK IN</button>
       <button id="btn-departure" class="btn btn-departure">CHECK OUT</button>
       <button id="btn-leave" class="btn btn-secondary">MARK LEAVE</button>
@@ -81,6 +83,21 @@
       <button id="btn-retry" class="btn btn-primary">Try again</button>
     </section>
   </main>
+
+  <div id="face-overlay" class="face-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="face-title">
+    <div class="face-panel">
+      <h2 id="face-title">Verify Your Face</h2>
+      <p class="hint" id="face-status">Camera ready</p>
+      <div class="camera-wrap">
+        <video id="face-video" playsinline autoplay muted></video>
+      </div>
+      <p class="hint small">
+        Camera processing stays on this phone. Only a face template is sent.
+        Blink checks deter simple spoofing but are not spoof-proof.
+      </p>
+      <button id="face-retry" class="btn btn-secondary">Cancel</button>
+    </div>
+  </div>
 
   <div id="message" class="message hidden" role="status" aria-live="polite"></div>
 

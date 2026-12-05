@@ -236,7 +236,7 @@ test("server attendanceOpen is used instead of the device clock", () => {
   assert.equal(buttons["btn-departure"].disabled, false);
 });
 
-test("a marked arrival is displayed as Present", () => {
+test("a late arrival is displayed with the backend status", () => {
   const buttons = makeButtons();
   const ctx = loadApp(buttons);
   ctx.renderToday({
@@ -245,11 +245,24 @@ test("a marked arrival is displayed as Present", () => {
     status: "Late",
     leave: false
   });
-  assert.equal(buttons["status-value"].textContent, "Present");
+  assert.equal(buttons["status-value"].textContent, "Late");
+  assert.ok(buttons["status-value"].classList.added.includes("late"));
+});
+
+test("an on-time arrival is displayed as On time", () => {
+  const buttons = makeButtons();
+  const ctx = loadApp(buttons);
+  ctx.renderToday({
+    arrivalTime: "09:30:00",
+    departureTime: null,
+    status: "On time",
+    leave: false
+  });
+  assert.equal(buttons["status-value"].textContent, "On time");
   assert.ok(buttons["status-value"].classList.added.includes("on-time"));
 });
 
-test("a finished day is still displayed as Present", () => {
+test("a finished day keeps the backend status", () => {
   const buttons = makeButtons();
   const ctx = loadApp(buttons);
   ctx.renderToday({
@@ -258,7 +271,8 @@ test("a finished day is still displayed as Present", () => {
     status: "Late",
     leave: false
   });
-  assert.equal(buttons["status-value"].textContent, "Present");
+  assert.equal(buttons["status-value"].textContent, "Late");
+  assert.ok(buttons["status-value"].classList.added.includes("done"));
 });
 
 test("arrival and departure times are shown as HH:MM AM/PM", () => {

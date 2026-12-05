@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b6b3a" />
+  <title>RGMCE Face Enrollment</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <img src="Images/Logo.png" alt="RGMCE Logo" class="site-logo" onerror="this.style.display='none'" />
+    <h1>Rajiv Gandhi Memorial College of Education</h1>
+    <p class="subtitle">Face Enrollment (Administrator)</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>One-time face enrollment</h2>
+      <p class="hint">
+        Generate a one-time token by running <code>createEnrollmentToken('TEACHER_ID')</code>
+        in the Apps Script editor, then use it here. Tokens expire in 15 minutes and
+        work once. Only enroll with the teacher's informed consent.
+      </p>
+
+      <form id="enroll-form" autocomplete="off">
+        <input id="teacher-id" type="text" autocapitalize="characters" spellcheck="false"
+               required placeholder="Teacher ID" />
+        <input id="enroll-token" type="text" autocapitalize="characters" spellcheck="false"
+               required placeholder="Enrollment token" />
+        <label class="consent">
+          <input id="consent" type="checkbox" required />
+          <span>I have explained and obtained the teacher's consent to register a face
+          template for attendance verification.</span>
+        </label>
+        <button type="submit" id="start-btn" class="btn btn-primary">Start Camera &amp; Register</button>
+      </form>
+
+      <p class="hint small" id="enroll-status"></p>
+    </section>
+
+    <section class="card hidden" id="camera-card">
+      <h2>Capture face</h2>
+      <p class="hint" id="camera-status">Camera ready</p>
+      <div class="camera-wrap">
+        <video id="face-video" playsinline autoplay muted></video>
+      </div>
+      <button type="button" id="cancel-btn" class="btn btn-secondary">Cancel</button>
+    </section>
+
+    <section class="card hidden" id="done-card">
+      <h2>Done</h2>
+      <p class="hint" id="done-text"></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p class="small">
+      Only a mathematical face template is stored (in the private Faces sheet), never a
+      photograph. Processing happens on this device. Client-side liveness checks are not
+      spoof-proof; this system is a deterrent, not strong biometric authentication.
+    </p>
+  </footer>
+
+  <script>
+    "use strict";
+
+    /* Keep this in sync with ENDPOINT in docs/app.js */
+    var ENDPOINT = "https://script.google.com/macros/s/AKfycbw7yrGHk_4FXOO7VZq9rLTixSqbJFHHzxDlz3V1fuH12MBQ2JcLfaqSk5Mq348BJBgX/exec";
+    var MODEL_URL = "models";
+    var LIB_URL = "vendor/face-api.js";
+    var cameraStream = null;
+    var session = { done: false };
+
+    function $(id) { return document.getElementById(id); }
+    function setStatus(text) { $("enroll-status").textContent = text || ""; }
+    function setCameraStatus(text) { $("camera-status").textContent = text || ""; }
+
+    function callBackend(payload) {
+      return fetch(ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload)
+      }).then(function (res) {
+        if (!res.ok) throw new Error("Server error (HTTP " + res.status + ").");
+        return res.json();
+      }).then(function (data) {
+        if (!data || data.ok !== true) {
+          throw new Error(data && data.error ? data.error : "Unexpected server response.");
+        }
+        return data;
+      });
+    }
+
+    function loadFaceApi() {
+      return new Promise(function (resolve, reject) {
+        var script = document.createElement("script");
+        script.src = LIB_URL;
+        script.async = true;
+        script.onload = function () {
+          if (typeof faceapi === "undefined") { reject(new Error("Face library failed to load.")); return; }
+          faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL)
+            .then(function () { return faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL); })
+            .then(function () { return faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL); })
+            .then(resolve)
+            .catch(function () { reject(new Error("Face models are not installed under docs/models/.")); });
+        };
+        script.onerror = function () { reject(new Error("Face library not found under docs/vendor/.")); };
+        document.head.appendChild(script);
+      });
+    }
+
+    function eyeAspectRatio(pts) {
+      function d(a, b) {
+        var dx = a.x - b.x, dy = a.y - b.y;
+        return Math.sqrt(dx * dx + dy * dy);
+      }
+      var h = d(pts[0], pts[3]);
+      if (!h) return 0;
+      return (d(pts[1], pts[5]) + d(pts[2], pts[4])) / (2 * h);
+    }
+
+    function stopCamera() {
+      if (cameraStream) {
+        cameraStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { /* ignore */ } });
+      }
+      cameraStream = null;
+      var v = $("face-video");
+      try { v.pause(); } catch (e) { /* ignore */ }
+      v.srcObject = null;
+      $("camera-card").classList.add("hidden");
+    }
+
+    function captureDescriptor(video) {
+      return new Promise(function (resolve, reject) {
+        var start = Date.now();
+        var eyesClosed = false;
+        var blinked = false;
+        var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+
+        function tick() {
+          if (session.done) { reject(new Error("Cancelled.")); return; }
+          if (Date.now() - start > 20000) { reject(new Error("Timed out. Please try again.")); return; }
+          faceapi.detectAllFaces(video, options).withFaceLandmarks().then(function (results) {
+            if (!results || results.length === 0) { setCameraStatus("No face detected. Move closer."); setTimeout(tick, 350); return; }
+            if (results.length > 1) { setCameraStatus("Multiple faces detected. Only the teacher should be visible."); setTimeout(tick, 350); return; }
+            setCameraStatus(blinked ? "Capturing..." : "Face detected. Please blink.");
+            var lm = results[0].landmarks;
+            var ear = (eyeAspectRatio(lm.getLeftEye()) + eyeAspectRatio(lm.getRightEye())) / 2;
+            if (ear < 0.20) eyesClosed = true;
+            else if (eyesClosed && ear > 0.25) blinked = true;
+            if (!blinked) { setTimeout(tick, 350); return; }
+            faceapi.detectSingleFace(video, options).withFaceLandmarks().withFaceDescriptor().then(function (single) {
+              if (!single) { setCameraStatus("Face lost. Hold still."); setTimeout(tick, 350); return; }
+              resolve(Array.prototype.slice.call(single.descriptor));
+            }).catch(function () { setTimeout(tick, 350); });
+          }).catch(function () { setCameraStatus("Model error. Retrying..."); setTimeout(tick, 500); });
+        }
+        tick();
+      });
+    }
+
+    $("enroll-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var teacherId = $("teacher-id").value.trim().toUpperCase();
+      var token = $("enroll-token").value.trim().toUpperCase();
+      if (!teacherId || !token) return;
+      if (!$("consent").checked) { setStatus("Consent is required before enrollment."); return; }
+      $("start-btn").disabled = true;
+      setStatus("Loading face models...");
+      session = { done: false };
+
+      loadFaceApi().then(function () {
+        setStatus("Opening camera...");
+        return navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+      }).then(function (stream) {
+        cameraStream = stream;
+        var video = $("face-video");
+        $("camera-card").classList.remove("hidden");
+        video.srcObject = stream;
+        return video.play().then(function () { return captureDescriptor(video); });
+      }).then(function (descriptor) {
+        stopCamera();
+        setStatus("Saving face template...");
+        return callBackend({
+          action: "enrollFace",
+          teacherId: teacherId,
+          token: token,
+          consent: true,
+          descriptor: descriptor,
+          templateVersion: "1"
+        });
+      }).then(function (data) {
+        $("done-card").classList.remove("hidden");
+        $("done-text").textContent = "Face registered for " + data.teacherId + " at " + data.registeredAt + ".";
+        setStatus("");
+      }).catch(function (err) {
+        stopCamera();
+        setStatus(err && err.message ? err.message : String(err));
+      }).then(function () {
+        $("start-btn").disabled = false;
+      });
+    });
+
+    $("cancel-btn").addEventListener("click", function () {
+      session.done = true;
+      stopCamera();
+      setStatus("Cancelled.");
+    });
+  </script>
+</body>
+</html>
