@@ -91,13 +91,22 @@ Out against the stored template.
   copy the token (Apps Script's Run button does not accept arguments). Open
   `docs/enroll.html`, enter the Teacher ID, the one-time token and consent, then
   capture the face. Tokens expire after 15 minutes and cannot be reused.
-- **Capture:** the phone's front camera detects exactly one face, requires a blink,
-  then computes a 128-dimension face template. The camera stops immediately.
+- **Capture:** the phone's front camera detects exactly one face, requires a blink
+  with both eyes over consecutive frames, then rechecks that exactly one face is
+  still visible before computing a 128-dimension face template. The camera stops
+  immediately.
 - **Storage:** only the mathematical template is stored (in the private `Faces`
   sheet), never a photograph or video.
 - **Server validation:** the descriptor must be exactly 128 finite numbers in a
   reasonable range, the template version must be supported, and the teacher must be
-  active with a valid, unused, unexpired token and explicit consent.
+  active with a valid, unused, unexpired token and explicit consent. The stored
+  `Consent At` must still be valid, there must be exactly one `Faces` row for the
+  teacher, and `FACE_MATCH_THRESHOLD` must be a number from `0.35` to `0.6`.
+- **Token safety:** the one-time token is retired only after the template saves, so
+  a failed save can be retried with the same token. Retries reconcile with the
+  previous attempt, so a partial write is repaired rather than duplicated and an
+  already-saved template is not overwritten. If retirement fails, the page warns
+  the administrator to revoke or replace the token.
 - **Server check:** the Apps Script backend compares the submitted template with
   the enrolled one (Euclidean distance ≤ `FACE_MATCH_THRESHOLD`, default 0.6).
 

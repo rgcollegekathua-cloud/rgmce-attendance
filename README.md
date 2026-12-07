@@ -45,6 +45,10 @@ Teacher attendance app for Rajiv Gandhi Memorial College of Education, Kathua (J
   audit trail, not proof of presence.
 - Face verification is optional and not spoof-proof; it is not strong biometric
   authentication.
+- Face marking re-checks consent, requires exactly one `Faces` row per teacher, and
+  rejects a `FACE_MATCH_THRESHOLD` outside 0.35-0.6. Enrollment tokens are retired
+  only after the template saves, and retries repair a partial write instead of
+  duplicating or overwriting the template.
 - The spreadsheet stays private; only the Apps Script web URL is public.
 
 ## Tests

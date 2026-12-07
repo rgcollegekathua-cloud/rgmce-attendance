@@ -104,7 +104,8 @@ function callBackend(payload) {
 // If the configuration cannot be loaded there is no safe fallback: the GPS
 // based actions stay disabled so a teacher is never rejected for the wrong
 // reason. Leave does not need a location, so it keeps working.
-function loadServerConfig() {
+function loadServerConfig(force) {
+  if (force) state.serverConfig = null;
   if (state.serverConfig) return Promise.resolve(state.serverConfig);
   if (state.configPromise) return state.configPromise;
   var pending = callBackend({ action: "config" }).then(function (data) {
@@ -115,7 +116,8 @@ function loadServerConfig() {
       maxAccuracyM: Number(data.maxAccuracyM) || 150,
       requireFace: data.requireFace === true,
       requireWifi: data.requireWifi === true,
-      faceMatchThreshold: Number(data.faceMatchThreshold) || 0.6
+      faceMatchThreshold: data.faceMatchThreshold == null ? 0.6 : Number(data.faceMatchThreshold),
+      faceConfigValid: data.faceConfigValid !== false
     };
     if (isNaN(cfg.lat) || isNaN(cfg.lng)) {
       throw new Error("College coordinates are not configured on the server.");
@@ -438,6 +440,8 @@ function captureFaceDescriptor(video, session) {
     var start = Date.now();
     var eyesClosed = false;
     var blinked = false;
+    var closedFrames = 0;
+    var openFrames = 0;
     var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
 
     function stop(err, descriptor) {
@@ -466,22 +470,43 @@ function captureFaceDescriptor(video, session) {
           }
           faceStatus(blinked ? "Checking identity..." : "Face detected. Please blink.");
           var lm = results[0].landmarks;
-          var ear = (eyeAspectRatio(lm.getLeftEye()) + eyeAspectRatio(lm.getRightEye())) / 2;
-          if (ear < 0.20) eyesClosed = true;
-          else if (eyesClosed && ear > 0.25) blinked = true;
+          // Check both eyes separately. Averaging them lets a wink pass, and
+          // requiring consecutive frames reduces false positives.
+          var bothClosed = eyeAspectRatio(lm.getLeftEye()) < 0.20 &&
+            eyeAspectRatio(lm.getRightEye()) < 0.20;
+          var bothOpen = eyeAspectRatio(lm.getLeftEye()) > 0.25 &&
+            eyeAspectRatio(lm.getRightEye()) > 0.25;
+          if (bothClosed) {
+            closedFrames++;
+            openFrames = 0;
+          } else if (bothOpen) {
+            openFrames++;
+            closedFrames = 0;
+          } else {
+            closedFrames = 0;
+            openFrames = 0;
+          }
+          if (closedFrames >= 2) eyesClosed = true;
+          if (eyesClosed && openFrames >= 2) blinked = true;
 
           if (!blinked) {
             setTimeout(tick, 350);
             return;
           }
-          faceapi.detectSingleFace(video, options).withFaceLandmarks().withFaceDescriptor()
-            .then(function (single) {
-              if (!single) {
+          // Re-check that exactly one face is still visible before capturing.
+          faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptor()
+            .then(function (singles) {
+              if (!singles || singles.length === 0) {
                 faceStatus("Face lost. Hold still.");
                 setTimeout(tick, 350);
                 return;
               }
-              stop(null, Array.prototype.slice.call(single.descriptor));
+              if (singles.length > 1) {
+                faceStatus("Multiple faces detected. Only you should be visible.");
+                setTimeout(tick, 350);
+                return;
+              }
+              stop(null, Array.prototype.slice.call(singles[0].descriptor));
             })
             .catch(function () { setTimeout(tick, 350); });
         })
@@ -593,8 +618,13 @@ function markAttendance(type) {
   updateActionButtons(state.todayData);
   showMessage("Preparing verification...", "info");
 
-  loadServerConfig()
+  // Always refresh before marking so a change to REQUIRE_FACE or the match
+  // threshold takes effect without the teacher reloading the page.
+  loadServerConfig(true)
     .then(function (cfg) {
+      if (cfg.requireFace && cfg.faceConfigValid === false) {
+        throw new Error("Face verification is misconfigured on the server. Please contact the administrator.");
+      }
       if (!cfg.requireFace) return { cfg: cfg, descriptor: null };
       showMessage("Verifying your face...", "info");
       return verifyFace().then(function (descriptor) {

@@ -39,6 +39,8 @@ class MockSheet {
   constructor(name, data) {
     this.name = name;
     this.data = data.map((r) => r.slice());
+    this.failNextWrite = false;
+    this.partialWriteNext = null;
   }
   getName() { return this.name; }
   getSheetId() { return 1; }
@@ -48,7 +50,13 @@ class MockSheet {
   setFrozenRows() { return this; }
   autoResizeColumns() { return this; }
   deleteRow(row) { this.data.splice(row - 1, 1); return this; }
-  appendRow(row) { this.data.push(row.slice()); }
+  appendRow(row) {
+    if (this.failNextWrite) { this.failNextWrite = false; throw new Error("simulated write failure"); }
+    var partial = this.partialWriteNext;
+    this.partialWriteNext = null;
+    this.data.push(partial === "truncated" ? [row[0]] : row.slice());
+    if (partial) throw new Error("simulated partial write failure");
+  }
   getRange(row, col, numRows, numCols) {
     const h = numRows == null ? 1 : numRows;
     const w = numCols == null ? 1 : numCols;
@@ -86,12 +94,21 @@ class MockSheet {
         return chain;
       },
       setValues(vals) {
-        vals.forEach((r, i) => {
-          r.forEach((v, j) => {
-            if (!sheet.data[row - 1 + i]) sheet.data[row - 1 + i] = [];
-            sheet.data[row - 1 + i][col - 1 + j] = v;
+        if (sheet.failNextWrite) { sheet.failNextWrite = false; throw new Error("simulated write failure"); }
+        var partial = sheet.partialWriteNext;
+        sheet.partialWriteNext = null;
+        if (partial === "truncated") {
+          if (!sheet.data[row - 1]) sheet.data[row - 1] = [];
+          sheet.data[row - 1][col - 1] = vals[0][0];
+        } else {
+          vals.forEach((r, i) => {
+            r.forEach((v, j) => {
+              if (!sheet.data[row - 1 + i]) sheet.data[row - 1 + i] = [];
+              sheet.data[row - 1 + i][col - 1 + j] = v;
+            });
           });
-        });
+        }
+        if (partial) throw new Error("simulated partial write failure");
         return chain;
       },
       merge() { return chain; },
@@ -124,6 +141,7 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
   }
 
   const cacheStore = new Map();
+  const cacheFail = { remove: false, put: false };
   const triggers = [];
   const ctx = {
     console,
@@ -146,10 +164,17 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
             return entry.value;
           },
           put: (k, v, ttlSeconds) => {
+            if (cacheFail.put && String(k).indexOf("ENROLL_ATTEMPT_") !== 0) {
+              cacheFail.put = false;
+              throw new Error("simulated cache put failure");
+            }
             const expiresAt = ttlSeconds ? MockDate.now() + ttlSeconds * 1000 : 0;
             cacheStore.set(k, { value: v, expiresAt });
           },
-          remove: (k) => { cacheStore.delete(k); }
+          remove: (k) => {
+            if (cacheFail.remove) { cacheFail.remove = false; throw new Error("simulated cache remove failure"); }
+            cacheStore.delete(k);
+          }
         };
       }
     },
@@ -202,6 +227,7 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
     },
     _sheets: sheets,
     _lock: lock,
+    _cacheFail: cacheFail,
     _triggers: triggers,
     _advance(ms) { nowMs += ms; }
   };
@@ -727,6 +753,9 @@ test("enrollment stores a template and consumes the one-time token", () => {
     action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
   });
   assert.equal(res.ok, true);
+  assert.equal(res.templateSaved, true);
+  assert.equal(res.tokenRetired, true);
+  assert.equal(res.tokenRetirement, "removed");
   const faces = ctx._sheets.Faces.data;
   assert.equal(faces.length, 2);
   assert.equal(faces[1][0], "T001");
@@ -949,6 +978,279 @@ test("expired enrollment token is rejected", () => {
   assert.equal(res.ok, false);
   assert.match(res.error, /invalid, expired or already used/i);
   assert.equal(ctx._sheets.Faces, undefined, "nothing may be stored");
+});
+
+function faceConfig(threshold) {
+  return [
+    ["Key", "Value"],
+    ["COLLEGE_LAT", 32.7],
+    ["COLLEGE_LNG", 75.3],
+    ["RADIUS_M", 100],
+    ["LATE_AFTER", "10:00"],
+    ["MAX_ACCURACY_M", 150],
+    ["REQUIRE_FACE", "yes"],
+    ["FACE_MATCH_THRESHOLD", threshold]
+  ];
+}
+
+const FACES_HEADER = ["Teacher ID", "Face Template", "Face Registered At", "Template Version", "Consent At"];
+
+test("a stored template without valid consent blocks attendance", () => {
+  for (const consent of ["", "withdrawn", "no", false]) {
+    const ctx = fresh({ config: CONFIG_FACE_ON });
+    ctx._sheets.Faces = new MockSheet("Faces", [
+      FACES_HEADER,
+      ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", consent]
+    ]);
+    const res = call(ctx, {
+      action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "FACE_CONSENT_REQUIRED");
+    assert.match(res.error, /consent/i);
+    assert.equal(ctx._sheets.Attendance.data.length, 1, "no row may be written");
+  }
+});
+
+test("duplicate face rows block attendance", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    FACES_HEADER,
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", "2026-10-20 10:00:00"],
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:05:00", "1", "2026-10-20 10:05:00"]
+  ]);
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "FACE_TEMPLATE_DUPLICATE");
+  assert.match(res.error, /multiple face records|duplicate/i);
+  assert.equal(ctx._sheets.Attendance.data.length, 1, "no row may be written");
+});
+
+test("duplicate face rows block enrollment without consuming the token", () => {
+  const ctx = fresh();
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    FACES_HEADER,
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", "2026-10-20 10:00:00"],
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:05:00", "1", "2026-10-20 10:05:00"]
+  ]);
+  const token = ctx.createEnrollmentToken("T001");
+  const blocked = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.2)
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, "FACE_TEMPLATE_DUPLICATE");
+
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    FACES_HEADER,
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", "2026-10-20 10:00:00"]
+  ]);
+  const retry = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.2)
+  });
+  assert.equal(retry.ok, true, "a duplicate error must not consume the token");
+});
+
+test("a failed template save does not consume the enrollment token", () => {
+  const ctx = fresh();
+  ctx._sheets.Faces = new MockSheet("Faces", [FACES_HEADER]);
+  const token = ctx.createEnrollmentToken("T001");
+  ctx._sheets.Faces.failNextWrite = true;
+  const failed = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, "FACE_SAVE_FAILED");
+  assert.equal(failed.templateSaved, false);
+  assert.equal(failed.tokenRetired, false);
+  assert.equal(failed.tokenRetirement, "not_attempted");
+  assert.match(failed.error, /still valid|try again/i);
+
+  const retry = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(retry.ok, true, "the same token must work after a failed save");
+  assert.equal(retry.templateSaved, true);
+  assert.equal(retry.tokenRetired, true);
+  assert.equal(ctx._sheets.Faces.data.length, 2);
+});
+
+test("strict consent accepts only recognised values", () => {
+  const accepted = [
+    true, "yes", "TRUE", "1", "on", "accepted", "granted", "consented",
+    "2026-10-20 10:00:00", "2026-10-20T10:00:00.000Z",
+    new Date("2026-10-20T10:00:00.000Z"), 1
+  ];
+  for (const consent of accepted) {
+    const ctx = fresh({ config: CONFIG_FACE_ON });
+    ctx._sheets.Faces = new MockSheet("Faces", [
+      FACES_HEADER,
+      ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", consent]
+    ]);
+    const res = call(ctx, {
+      action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+    });
+    assert.equal(res.ok, true, "consent value must be accepted: " + String(consent));
+    assert.equal(ctx._sheets.Attendance.data.length, 2);
+  }
+});
+
+test("strict consent rejects unknown, pending and negative values", () => {
+  const rejected = [
+    null, undefined, "", "   ", "pending", "n/a", "N/A", "withdrawn", "revoked",
+    "declined", "false", "no", "0", false, 0, "maybe", "unknown", "2026-13-01",
+    "2026-02-31"
+  ];
+  for (const consent of rejected) {
+    const ctx = fresh({ config: CONFIG_FACE_ON });
+    ctx._sheets.Faces = new MockSheet("Faces", [
+      FACES_HEADER,
+      ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", consent]
+    ]);
+    const res = call(ctx, {
+      action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+    });
+    assert.equal(res.ok, false, "consent value must be rejected: " + String(consent));
+    assert.equal(res.code, "FACE_CONSENT_REQUIRED");
+    assert.equal(ctx._sheets.Attendance.data.length, 1, "no row may be written");
+  }
+});
+
+test("a failed token removal invalidates the token with a marker", () => {
+  const ctx = fresh();
+  const token = ctx.createEnrollmentToken("T001");
+  ctx._cacheFail.remove = true;
+  const res = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.templateSaved, true);
+  assert.equal(res.tokenRetired, true);
+  assert.equal(res.tokenRetirement, "invalidated");
+  assert.equal(res.warning, undefined);
+
+  const reuse = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(reuse.ok, false);
+  assert.match(reuse.error, /invalid, expired or already used/i);
+  assert.equal(ctx._sheets.Faces.data.length, 2, "no duplicate may be created");
+});
+
+test("a failed token removal and marker is reported, and retry preserves the template", () => {
+  const ctx = fresh();
+  const token = ctx.createEnrollmentToken("T001");
+  ctx._cacheFail.remove = true;
+  ctx._cacheFail.put = true;
+  const first = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.templateSaved, true);
+  assert.equal(first.tokenRetired, false);
+  assert.equal(first.tokenRetirement, "failed");
+  assert.match(first.warning, /could not be retired/i);
+  const stored = ctx._sheets.Faces.data[1][1];
+
+  const retry = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.2)
+  });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.alreadySaved, true);
+  assert.equal(retry.tokenRetired, true);
+  assert.equal(ctx._sheets.Faces.data[1][1], stored, "the existing template must not be overwritten");
+  assert.equal(ctx._sheets.Faces.data.length, 2);
+});
+
+test("a write that applies and then throws is reconciled without a duplicate", () => {
+  const ctx = fresh();
+  ctx._sheets.Faces = new MockSheet("Faces", [FACES_HEADER]);
+  const token = ctx.createEnrollmentToken("T001");
+  ctx._sheets.Faces.partialWriteNext = "full";
+  const res = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.templateSaved, true);
+  assert.equal(res.recovered, true);
+  assert.equal(res.tokenRetired, true);
+  assert.equal(ctx._sheets.Faces.data.length, 2);
+
+  const reuse = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(reuse.ok, false, "the token must be retired after reconciliation");
+});
+
+test("a truncated write is repaired on retry without duplicating a row", () => {
+  const ctx = fresh();
+  ctx._sheets.Faces = new MockSheet("Faces", [FACES_HEADER]);
+  const token = ctx.createEnrollmentToken("T001");
+  ctx._sheets.Faces.partialWriteNext = "truncated";
+  const failed = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, "FACE_SAVE_FAILED");
+  assert.equal(ctx._sheets.Faces.data.length, 2, "the partial row exists");
+
+  const retry = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.templateSaved, true);
+  assert.equal(retry.tokenRetired, true);
+  assert.equal(ctx._sheets.Faces.data.length, 2, "retry must update, not duplicate");
+  assert.equal(JSON.parse(ctx._sheets.Faces.data[1][1]).length, 128);
+});
+
+test("a malformed mark descriptor is reported as invalid, not missing", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3,
+    descriptor: vec(0.1).slice(0, 127)
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "INVALID_DESCRIPTOR");
+  assert.match(res.error, /face data received was invalid/i);
+});
+
+test("an unsafe face threshold blocks attendance", () => {
+  for (const threshold of [0.9, 0.1, "abc"]) {
+    const ctx = fresh({ config: faceConfig(threshold) });
+    const token = ctx.createEnrollmentToken("T001");
+    call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+    const res = call(ctx, {
+      action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+    });
+    assert.equal(res.ok, false, "threshold " + String(threshold) + " must be rejected");
+    assert.equal(res.code, "FACE_CONFIG_INVALID");
+    assert.match(res.error, /configured correctly/i);
+    assert.equal(ctx._sheets.Attendance.data.length, 1, "no row may be written");
+  }
+});
+
+test("the minimum safe face threshold is accepted", () => {
+  const ctx = fresh({ config: faceConfig(0.35) });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const res = call(ctx, {
+    action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+});
+
+test("config endpoint reports threshold validity", () => {
+  const good = call(fresh({ config: CONFIG_FACE_ON }), { action: "config" });
+  assert.equal(good.faceMatchThreshold, 0.6);
+  assert.equal(good.faceConfigValid, true);
+
+  const bad = call(fresh({ config: faceConfig(0.9) }), { action: "config" });
+  assert.equal(bad.faceMatchThreshold, null);
+  assert.equal(bad.faceConfigValid, false);
 });
 
 // ---- Automatic leave trigger -----------------------------------------------

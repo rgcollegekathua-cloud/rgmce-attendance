@@ -189,7 +189,7 @@ private `Faces` sheet and the new `Config` keys; existing data is untouched.
      `function makeToken() { return createEnrollmentToken('T001'); }`
    - Copy the returned token. It is valid for **15 minutes** and works **once**.
    - Open `https://YOUR-SITE/enroll.html`, enter the Teacher ID and token, tick the
-     consent box, and capture the face (one face, then blink).
+     consent box, and capture the face (one face, then blink with both eyes).
    - The template is saved in the private `Faces` sheet.
 3. **Test with the gate off:** check in normally with `REQUIRE_FACE = no`.
 4. **Enable the gate only after successful testing and approval:** set
@@ -209,6 +209,22 @@ sheet after a backup).
 
 - **Consent:** the enrollment page records a consent timestamp (`Consent At`) and
   refuses to save a template unless the consent box is ticked.
+- **Consent at marking time:** the `Consent At` value is re-checked on every mark.
+  Only an affirmative value (`yes`, `true`, `1`, `on`, `accepted`, `granted`,
+  `consented`), a positive number, or a real date/timestamp is accepted. Blank,
+  `pending`, `n/a`, `no`, `false`, `0`, `withdrawn`, `revoked`, `declined` and any
+  unrecognised text blocks face marking until the administrator resolves it.
+- **Duplicates:** keep exactly one `Faces` row per Teacher ID. More than one row
+  blocks marking and re-enrollment until the duplicate is removed.
+- **Threshold:** `FACE_MATCH_THRESHOLD` must be a number from `0.35` to `0.6`.
+  A blank value uses `0.6`; non-numeric or out-of-range values block marking with
+  a configuration error instead of being accepted silently.
+- **Enrollment token:** the token is only retired after the template saves. If a
+  save fails, the same token can be retried until it expires. A retry is matched
+  to the previous attempt so it repairs the same row instead of creating a
+  duplicate, and never overwrites a template that was already saved. If the token
+  cannot be retired after a successful save, the page shows a warning and the
+  administrator should revoke or replace it.
 - **Access:** the spreadsheet stays private; the template is never sent to a browser.
 - **Retention:** only the mathematical 128-value template is stored.
 - **Deletion:** removing the `Faces` row removes the biometric data.
@@ -216,7 +232,9 @@ sheet after a backup).
 ### Security limitations (must be communicated)
 
 - Liveness/blink detection runs on the phone and is **not spoof-proof**; a video
-  replay or virtual camera can defeat it.
+  replay or virtual camera can defeat it. The final capture rechecks that exactly
+  one face is visible and the blink check uses both eyes over consecutive frames,
+  which reduces casual spoofing but does not stop a determined replay.
 - The server only compares a submitted vector with the enrolled template. A direct
   API caller can submit a fabricated descriptor, so this is **a deterrent and an
   audit aid, not strong biometric authentication**.

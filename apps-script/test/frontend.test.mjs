@@ -386,3 +386,56 @@ test("frontend never renders the teacher id after it is entered", () => {
   assert.ok(!/placeholder=/.test(html), "no placeholder teacher id hints");
   assert.ok(!/e\.g\.|example\s*id|T\d{3}/i.test(html), "no example teacher ids in the markup");
 });
+
+test("marking refreshes the cached server face configuration", async () => {
+  const ctx = loadApp(makeButtons());
+  ctx.state.serverConfig = { requireFace: true, lat: 32.7, lng: 75.3 };
+  let calls = 0;
+  ctx.fetch = () => {
+    calls++;
+    return Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve({
+        ok: true, collegeLat: 32.7, collegeLng: 75.3, radiusM: 100, maxAccuracyM: 150,
+        requireFace: false, requireWifi: false, faceMatchThreshold: 0.6, faceConfigValid: true
+      })
+    });
+  };
+  await ctx.loadServerConfig(true);
+  assert.equal(calls, 1, "a forced refresh must hit the server");
+  assert.equal(ctx.state.serverConfig.requireFace, false);
+  assert.match(code, /loadServerConfig\(true\)/, "markAttendance must force a refresh");
+});
+
+test("attendance capture rechecks exactly one face before using the descriptor", () => {
+  assert.ok(!/detectSingleFace\(video/.test(code), "the final capture must not use detectSingleFace");
+  assert.match(code, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptor\(\)/);
+  assert.match(code, /singles\.length\s*>\s*1/);
+});
+
+test("blink detection checks each eye over consecutive frames", () => {
+  assert.match(code, /getLeftEye\(\)/);
+  assert.match(code, /getRightEye\(\)/);
+  assert.match(code, /closedFrames/);
+  assert.match(code, /openFrames/);
+});
+
+test("enrollment capture rechecks one face and checks each eye", () => {
+  const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
+  assert.ok(!/detectSingleFace\(/.test(html), "enrollment must not use detectSingleFace");
+  assert.match(html, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptor\(\)/);
+  assert.match(html, /singles\.length\s*>\s*1/);
+  assert.match(html, /getLeftEye\(\)/);
+  assert.match(html, /getRightEye\(\)/);
+  assert.match(html, /closedFrames/);
+  assert.match(html, /openFrames/);
+  assert.match(html, /tokenRetired\s*===\s*false/);
+  assert.match(html, /could not be retired/i);
+});
+
+test("browser liveness is documented as not spoof-proof", () => {
+  const index = fs.readFileSync(path.join(here, "..", "..", "docs", "index.html"), "utf8");
+  const enroll = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
+  assert.match(index, /not spoof-proof/i);
+  assert.match(enroll, /not strong biometric authentication|not spoof-proof/i);
+});

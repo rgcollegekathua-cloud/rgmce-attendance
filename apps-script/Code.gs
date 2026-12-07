@@ -26,6 +26,12 @@ var FACE_TEMPLATE_VERSION = "1";
 var DESCRIPTOR_LENGTH = 128;
 // face-api.js descriptors are small floats. Reject fabricated/huge values.
 var DESCRIPTOR_ABS_LIMIT = 10;
+// face-api.js defaults to 0.6 for the same person. Values above 0.6 are too
+// permissive; values below 0.35 cause frequent false rejects. Out-of-range or
+// non-numeric configuration is rejected rather than silently clamped.
+var FACE_THRESHOLD_DEFAULT = 0.6;
+var FACE_THRESHOLD_MIN = 0.35;
+var FACE_THRESHOLD_MAX = 0.6;
 var EARTH_RADIUS_M = 6371000;
 
 var CONFIG_DEFAULTS = [
@@ -104,6 +110,7 @@ function setup(spreadsheetId) {
 
 function handleConfig_() {
   var cfg = readConfig_();
+  var faceThreshold = faceMatchThreshold_(cfg);
   return {
     ok: true,
     collegeLat: cfg.COLLEGE_LAT,
@@ -113,7 +120,8 @@ function handleConfig_() {
     maxAccuracyM: cfg.MAX_ACCURACY_M,
     requireFace: isYes_(cfg.REQUIRE_FACE),
     requireWifi: isYes_(cfg.REQUIRE_WIFI),
-    faceMatchThreshold: Number(cfg.FACE_MATCH_THRESHOLD) || 0.6
+    faceMatchThreshold: faceThreshold,
+    faceConfigValid: faceThreshold != null
   };
 }
 
@@ -317,6 +325,50 @@ function isYes_(value) {
   return s === "yes" || s === "true" || s === "1" || s === "on";
 }
 
+// A real consent timestamp (date optional time). This keeps the enrollment
+// workflow working while rejecting placeholders like "pending" or "n/a".
+function isConsentTimestamp_(value) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})(?:[ t](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?$/i.exec(value);
+  if (!m) return false;
+  var year = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+  if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  var dt = new Date(year, month - 1, day);
+  if (dt.getFullYear() !== year || dt.getMonth() !== month - 1 || dt.getDate() !== day) return false;
+  if (m[4] != null) {
+    var hh = Number(m[4]), mm = Number(m[5]), ss = m[6] == null ? 0 : Number(m[6]);
+    if (hh > 23 || mm > 59 || ss > 59) return false;
+  }
+  return true;
+}
+
+// Consent is tracked as the timestamp the teacher accepted the face policy.
+// Only explicitly recognised affirmative values or a real date are accepted.
+// Blank, pending, n/a, withdrawn and any unknown value means consent is absent.
+function isConsentValid_(value) {
+  if (value === true) return true;
+  if (value === false || value == null) return false;
+  if (Object.prototype.toString.call(value) === "[object Date]") {
+    return !isNaN(value.getTime());
+  }
+  if (typeof value === "number") return isFinite(value) && value > 0;
+  var s = String(value).trim().toLowerCase();
+  if (!s) return false;
+  if (s === "yes" || s === "true" || s === "1" || s === "on" ||
+    s === "accepted" || s === "granted" || s === "consented") return true;
+  return isConsentTimestamp_(s);
+}
+
+// Returns a safe threshold, or null when the sheet holds an unusable value.
+// A blank cell falls back to the safe default; anything non-numeric or outside
+// the documented range is treated as invalid so marking fails closed.
+function faceMatchThreshold_(cfg) {
+  var raw = cfg ? cfg.FACE_MATCH_THRESHOLD : null;
+  if (raw == null || String(raw).trim() === "") return FACE_THRESHOLD_DEFAULT;
+  var n = Number(raw);
+  if (!isFinite(n) || n < FACE_THRESHOLD_MIN || n > FACE_THRESHOLD_MAX) return null;
+  return n;
+}
+
 function facesSheet_() {
   var ss = getSheet_();
   var sheet = ss.getSheetByName(SHEET_FACES);
@@ -330,30 +382,43 @@ function facesSheet_() {
   return sheet;
 }
 
+function findFaceRows_(sheet, teacherId) {
+  var last = sheet.getLastRow();
+  var out = [];
+  if (last < 2) return out;
+  var rows = sheet.getRange(2, 1, last - 1, HEADERS_FACES.length).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    if (normalizeId_(rows[i][0]) === teacherId) out.push({ row: i + 2, values: rows[i] });
+  }
+  return out;
+}
+
 function readFaceTemplate_(teacherId) {
   var sheet;
   try { sheet = facesSheet_(); } catch (e) { return null; }
-  var last = sheet.getLastRow();
-  if (last < 2) return null;
-  var rows = sheet.getRange(2, 1, last - 1, HEADERS_FACES.length).getValues();
-  for (var i = 0; i < rows.length; i++) {
-    if (normalizeId_(rows[i][0]) !== teacherId) continue;
-    var raw = rows[i][1];
-    if (raw == null || raw === "") return null;
-    var descriptor;
-    if (Object.prototype.toString.call(raw) === "[object Array]") {
-      descriptor = raw;
-    } else {
-      try { descriptor = JSON.parse(String(raw)); } catch (e2) { return null; }
-    }
-    var version = String(rows[i][3] == null ? "" : rows[i][3]).trim();
-    return {
-      descriptor: descriptor,
-      version: version || FACE_TEMPLATE_VERSION,
-      registeredAt: rows[i][2]
-    };
+  var matches = findFaceRows_(sheet, teacherId);
+  if (matches.length === 0) return null;
+  if (matches.length > 1) return { duplicate: true };
+  var row = matches[0].values;
+  var version = String(row[3] == null ? "" : row[3]).trim();
+  var result = {
+    version: version || FACE_TEMPLATE_VERSION,
+    registeredAt: row[2],
+    consentAt: row[4]
+  };
+  var raw = row[1];
+  if (raw == null || raw === "") {
+    result.invalid = true;
+    return result;
   }
-  return null;
+  if (Object.prototype.toString.call(raw) === "[object Array]") {
+    result.descriptor = raw;
+  } else {
+    try { result.descriptor = JSON.parse(String(raw)); } catch (e2) {
+      result.invalid = true;
+    }
+  }
+  return result;
 }
 
 function normalizeDescriptor_(value) {
@@ -394,23 +459,37 @@ function verifyMarkEvidence_(teacherId, payload, cfg) {
 
   if (isYes_(cfg.REQUIRE_FACE)) {
     var stored = readFaceTemplate_(teacherId);
-    if (!stored || !stored.descriptor) {
+    if (!stored) {
       return { ok: false, code: "FACE_NOT_ENROLLED", error: "Your face is not registered yet. Please contact the administrator to enroll." };
+    }
+    if (stored.duplicate) {
+      return { ok: false, code: "FACE_TEMPLATE_DUPLICATE", error: "Multiple face records exist for this Teacher ID. Please contact the administrator to remove the duplicate before marking attendance." };
+    }
+    if (!isConsentValid_(stored.consentAt)) {
+      return { ok: false, code: "FACE_CONSENT_REQUIRED", error: "Face verification is not allowed because consent is missing or has been withdrawn. Please contact the administrator." };
     }
     if (String(stored.version) !== FACE_TEMPLATE_VERSION) {
       return { ok: false, code: "FACE_TEMPLATE_UNSUPPORTED", error: "Your face template is an unsupported version. Please ask the administrator to re-enroll your face." };
+    }
+    if (stored.invalid) {
+      return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
     }
     var template = normalizeDescriptor_(stored.descriptor);
     if (!template) {
       return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
     }
-    var probe = normalizeDescriptor_(payload.descriptor);
-    if (!probe) {
+    var threshold = faceMatchThreshold_(cfg);
+    if (threshold == null) {
+      return { ok: false, code: "FACE_CONFIG_INVALID", error: "Face verification is not configured correctly on the server. Please contact the administrator." };
+    }
+    if (payload.descriptor == null || payload.descriptor === "") {
       return { ok: false, code: "FACE_REQUIRED", error: "Face verification is required. Please try again." };
     }
+    var probe = normalizeDescriptor_(payload.descriptor);
+    if (!probe) {
+      return { ok: false, code: "INVALID_DESCRIPTOR", error: "The face data received was invalid. Please try the face check again." };
+    }
     var distance = euclideanDistance_(template, probe);
-    var threshold = Number(cfg.FACE_MATCH_THRESHOLD);
-    if (isNaN(threshold) || threshold <= 0) threshold = 0.6;
     if (distance == null || distance > threshold) {
       return { ok: false, code: "FACE_MISMATCH", error: "Face verification failed. Please try again." };
     }
@@ -423,19 +502,108 @@ function verifyMarkEvidence_(teacherId, payload, cfg) {
   return { ok: true };
 }
 
-function consumeEnrollmentToken_(token, teacherId) {
+function enrollmentTokenKey_(token) {
+  return "ENROLL_" + String(token == null ? "" : token).trim();
+}
+
+function enrollmentAttemptKey_(token) {
+  return "ENROLL_ATTEMPT_" + String(token == null ? "" : token).trim();
+}
+
+function enrollmentTokenMatches_(token, teacherId) {
   if (!token) return false;
   try {
-    var cache = CacheService.getScriptCache();
-    var key = "ENROLL_" + String(token).trim();
-    var bound = cache.get(key);
+    var bound = CacheService.getScriptCache().get(enrollmentTokenKey_(token));
     if (!bound) return false;
-    if (normalizeId_(bound) !== teacherId) return false;
-    cache.remove(key);
-    return true;
+    var text = String(bound);
+    if (text.indexOf("USED:") === 0) return false;
+    return normalizeId_(text) === teacherId;
   } catch (e) {
     return false;
   }
+}
+
+function readEnrollmentAttempt_(token) {
+  if (!token) return null;
+  try {
+    var raw = CacheService.getScriptCache().get(enrollmentAttemptKey_(token));
+    if (!raw) return null;
+    var obj = JSON.parse(String(raw));
+    if (!obj || !obj.teacherId || !obj.stamp) return null;
+    return obj;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeEnrollmentAttempt_(token, teacherId, stamp) {
+  if (!token) return;
+  try {
+    CacheService.getScriptCache().put(enrollmentAttemptKey_(token),
+      JSON.stringify({ teacherId: teacherId, stamp: stamp }), 900);
+  } catch (e) { /* best effort; the token itself is the authority */ }
+}
+
+function clearEnrollmentAttempt_(token) {
+  if (!token) return;
+  try { CacheService.getScriptCache().remove(enrollmentAttemptKey_(token)); } catch (e) { /* ignore */ }
+}
+
+function sameEnrollmentStamp_(value, stamp) {
+  if (value == null || stamp == null) return false;
+  if (Object.prototype.toString.call(value) === "[object Date]" && !isNaN(value.getTime())) {
+    return Utilities.formatDate(value, TIMEZONE, "yyyy-MM-dd HH:mm:ss") === String(stamp);
+  }
+  return String(value).trim() === String(stamp);
+}
+
+// Retire the token by removing it. If removal fails, overwrite it with a
+// non-matching marker so the same link cannot enroll again. Only report success
+// when one of those operations was verified.
+function retireEnrollmentToken_(token, teacherId) {
+  if (!token) return { retired: false, method: "not_valid" };
+  var key = enrollmentTokenKey_(token);
+  try {
+    var cache = CacheService.getScriptCache();
+    cache.remove(key);
+    try {
+      if (!cache.get(key)) return { retired: true, method: "removed" };
+    } catch (e) { /* fall through to the marker */ }
+  } catch (e) { /* fall through to the marker */ }
+  try {
+    var markerCache = CacheService.getScriptCache();
+    markerCache.put(key, "USED:" + teacherId, 900);
+    var after = markerCache.get(key);
+    if (after && String(after).indexOf("USED:") === 0) {
+      return { retired: true, method: "invalidated" };
+    }
+  } catch (e2) { /* failed */ }
+  return { retired: false, method: "failed" };
+}
+
+// Kept for callers that only need a boolean.
+function consumeEnrollmentToken_(token, teacherId) {
+  return retireEnrollmentToken_(token, teacherId).retired;
+}
+
+function enrollmentSavedResponse_(teacherId, registeredAt, retirement, extra) {
+  var res = {
+    ok: true,
+    teacherId: teacherId,
+    registeredAt: registeredAt,
+    templateSaved: true,
+    tokenRetired: !!retirement.retired,
+    tokenRetirement: retirement.method
+  };
+  if (extra) {
+    for (var k in extra) {
+      if (Object.prototype.hasOwnProperty.call(extra, k)) res[k] = extra[k];
+    }
+  }
+  if (!res.tokenRetired) {
+    res.warning = "The face template was saved, but the enrollment token could not be retired. Please ask the administrator to revoke or replace it.";
+  }
+  return res;
 }
 
 function handleEnrollFace_(payload) {
@@ -459,28 +627,53 @@ function handleEnrollFace_(payload) {
   if (requestedVersion !== FACE_TEMPLATE_VERSION) {
     return { ok: false, code: "FACE_TEMPLATE_UNSUPPORTED", error: "Unsupported face template version. Please refresh the enrollment page and try again." };
   }
-  if (!consumeEnrollmentToken_(payload.token, teacherId)) {
+  // Validate the token without consuming it. It is retired only after the save
+  // succeeds so a transient sheet error does not burn the enrollment link.
+  if (!enrollmentTokenMatches_(payload.token, teacherId)) {
     return { ok: false, error: "This enrollment link is invalid, expired or already used." };
   }
+  var priorAttempt = readEnrollmentAttempt_(payload.token);
   var sheet = facesSheet_();
+  var matches = findFaceRows_(sheet, teacherId);
+  if (matches.length > 1) {
+    return { ok: false, code: "FACE_TEMPLATE_DUPLICATE", error: "Multiple face records already exist for this Teacher ID. Please ask the administrator to remove the duplicate before enrolling again.", templateSaved: false, tokenRetired: false, tokenRetirement: "not_attempted" };
+  }
   var now = new Date();
   var stamp = Utilities.formatDate(now, TIMEZONE, "yyyy-MM-dd HH:mm:ss");
   var version = FACE_TEMPLATE_VERSION;
   var template = JSON.stringify(descriptor);
-  var last = sheet.getLastRow();
-  var found = -1;
-  if (last >= 2) {
-    var ids = sheet.getRange(2, 1, last - 1, 1).getValues();
-    for (var i = 0; i < ids.length; i++) {
-      if (normalizeId_(ids[i][0]) === teacherId) { found = i + 2; break; }
+
+  // A retry after an ambiguous write may already have saved this attempt's row.
+  // Recognise it by the attempt stamp and do not overwrite it.
+  if (matches.length === 1 && priorAttempt &&
+      normalizeId_(priorAttempt.teacherId) === teacherId &&
+      sameEnrollmentStamp_(matches[0].values[2], priorAttempt.stamp)) {
+    var already = retireEnrollmentToken_(payload.token, teacherId);
+    if (already.retired) clearEnrollmentAttempt_(payload.token);
+    return enrollmentSavedResponse_(teacherId, priorAttempt.stamp, already, { alreadySaved: true });
+  }
+
+  writeEnrollmentAttempt_(payload.token, teacherId, stamp);
+  try {
+    if (matches.length === 1) {
+      sheet.getRange(matches[0].row, 1, 1, HEADERS_FACES.length).setValues([[teacherId, template, stamp, version, stamp]]);
+    } else {
+      sheet.appendRow([teacherId, template, stamp, version, stamp]);
     }
+  } catch (e) {
+    // Sheets may apply a write but still return an error. Reconcile before
+    // asking the client to retry so a retry cannot create a duplicate row.
+    var after = findFaceRows_(sheet, teacherId);
+    if (after.length === 1 && sameEnrollmentStamp_(after[0].values[2], stamp)) {
+      var recovered = retireEnrollmentToken_(payload.token, teacherId);
+      if (recovered.retired) clearEnrollmentAttempt_(payload.token);
+      return enrollmentSavedResponse_(teacherId, stamp, recovered, { recovered: true });
+    }
+    return { ok: false, code: "FACE_SAVE_FAILED", error: "The face template could not be saved. Your enrollment token is still valid, so please try again.", templateSaved: false, tokenRetired: false, tokenRetirement: "not_attempted" };
   }
-  if (found > 0) {
-    sheet.getRange(found, 1, 1, HEADERS_FACES.length).setValues([[teacherId, template, stamp, version, stamp]]);
-  } else {
-    sheet.appendRow([teacherId, template, stamp, version, stamp]);
-  }
-  return { ok: true, teacherId: teacherId, registeredAt: stamp };
+  var retired = retireEnrollmentToken_(payload.token, teacherId);
+  if (retired.retired) clearEnrollmentAttempt_(payload.token);
+  return enrollmentSavedResponse_(teacherId, stamp, retired, null);
 }
 
 // Run this from the Apps Script editor to create a one-time enrollment token.
