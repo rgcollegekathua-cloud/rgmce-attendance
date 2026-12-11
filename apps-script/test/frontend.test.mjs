@@ -39,9 +39,11 @@ function makeButtons() {
   };
 }
 
-function loadApp(buttons) {
+function loadApp(buttons, win) {
   const ctx = {
     console: { log() { }, warn() { }, error() { } },
+    window: win,
+    URLSearchParams,
     document: {
       getElementById(id) {
         return buttons[id] || null;
@@ -409,28 +411,99 @@ test("marking refreshes the cached server face configuration", async () => {
 
 test("attendance capture rechecks exactly one face before using the descriptor", () => {
   assert.ok(!/detectSingleFace\(video/.test(code), "the final capture must not use detectSingleFace");
-  assert.match(code, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptor\(\)/);
+  assert.match(code, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
   assert.match(code, /singles\.length\s*>\s*1/);
 });
 
-test("blink detection checks each eye over consecutive frames", () => {
-  assert.match(code, /getLeftEye\(\)/);
-  assert.match(code, /getRightEye\(\)/);
-  assert.match(code, /closedFrames/);
-  assert.match(code, /openFrames/);
+test("enrollment and attendance stable face capture implementation is identical", () => {
+  const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
+  const extract = (src, startMarker, endMarker) => {
+    const start = src.indexOf(startMarker);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(start > -1 && end > start, `markers must exist: ${startMarker}`);
+    return src.slice(start, end).replace(/\s+/g, " ").trim();
+  };
+  const appCap = extract(code, "function createStableFaceCapture()", "function captureFaceDescriptor(video, session)");
+  const htmlCap = extract(html, "function createStableFaceCapture()", "function stopCamera()");
+  assert.equal(appCap, htmlCap, "stable capture must be identical in app.js and enroll.html");
+  assert.match(appCap, /STABLE_FRAMES_REQUIRED/);
+  assert.ok(!/closedFrames/.test(appCap), "frame counters for blink must not be used");
+  assert.ok(!/createBlinkDetector/.test(code), "blink detector must be removed from app.js");
+  assert.ok(!/createBlinkDetector/.test(html), "blink detector must be removed from enroll.html");
+  assert.ok(!/eyeAspectRatio/.test(code), "EAR must be removed from app.js");
+  assert.ok(!/eyeAspectRatio/.test(html), "EAR must be removed from enroll.html");
+  assert.ok(!/setTimeout\(tick, 350\)/.test(code), "attendance must not use 350ms blink polling");
+  assert.ok(!/setTimeout\(tick, 350\)/.test(html), "enrollment must not use 350ms blink polling");
 });
 
-test("enrollment capture rechecks one face and checks each eye", () => {
+function loadStableCapture() {
+  const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
+  const start = html.indexOf("function createStableFaceCapture()");
+  const end = html.indexOf("function stopCamera()", start);
+  const src = html.slice(start, end);
+  const ctx = { Math, Number, console };
+  vm.createContext(ctx);
+  vm.runInContext(src + "\nthis.createStableFaceCapture = createStableFaceCapture;", ctx);
+  return ctx.createStableFaceCapture;
+}
+
+test("stable capture requires consecutive single-face frames before ready", () => {
+  const createStableFaceCapture = loadStableCapture();
+  const s = createStableFaceCapture();
+  assert.deepStrictEqual({ ...s.observe(1) }, { stableCount: 1, ready: false, required: 3 });
+  assert.deepStrictEqual({ ...s.observe(1) }, { stableCount: 2, ready: false, required: 3 });
+  assert.deepStrictEqual({ ...s.observe(1) }, { stableCount: 3, ready: true, required: 3 });
+});
+
+test("stable capture resets on no-face or multiple-face frames", () => {
+  const createStableFaceCapture = loadStableCapture();
+  const s = createStableFaceCapture();
+  s.observe(1); s.observe(1);
+  assert.equal(s.observe(0).ready, false);
+  assert.equal(s.observe(1).stableCount, 1);
+  s.observe(1);
+  assert.equal(s.observe(2).ready, false);
+  assert.equal(s.observe(1).stableCount, 1);
+});
+
+test("stable capture reset clears progress", () => {
+  const createStableFaceCapture = loadStableCapture();
+  const s = createStableFaceCapture();
+  s.observe(1); s.observe(1);
+  s.reset();
+  assert.equal(s.observe(1).stableCount, 1);
+});
+
+test("enrollment uses stable single-face capture with clear status messages", () => {
   const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
   assert.ok(!/detectSingleFace\(/.test(html), "enrollment must not use detectSingleFace");
-  assert.match(html, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptor\(\)/);
+  assert.match(html, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
   assert.match(html, /singles\.length\s*>\s*1/);
-  assert.match(html, /getLeftEye\(\)/);
-  assert.match(html, /getRightEye\(\)/);
-  assert.match(html, /closedFrames/);
-  assert.match(html, /openFrames/);
+  assert.match(html, /createStableFaceCapture\(\)/);
+  assert.match(html, /Detecting face\.\.\. hold still/);
+  assert.match(html, /Capturing face\.\.\./);
+  assert.match(html, /No face detected\. Move closer\./);
+  assert.match(html, /Multiple faces detected\. Only the teacher should be visible\./);
+  assert.match(html, /stability\.reset\(\)/);
+  assert.match(html, /Opening camera\.\.\./);
+  assert.match(html, /Saving face template\.\.\./);
+  assert.ok(!/blink/i.test(html), "no blink wording in enrollment");
+  assert.ok(!/EAR/.test(html), "no EAR diagnostics in enrollment");
   assert.match(html, /tokenRetired\s*===\s*false/);
   assert.match(html, /could not be retired/i);
+});
+
+test("attendance verification uses stable single-face capture and keeps face match flow", () => {
+  assert.match(code, /createStableFaceCapture\(\)/);
+  assert.match(code, /Detecting face\.\.\. hold still/);
+  assert.match(code, /Capturing face\.\.\./);
+  assert.match(code, /No face detected\. Move closer and face the camera\./);
+  assert.match(code, /Multiple faces detected\. Only you should be visible\./);
+  assert.match(code, /verifyFace\(\)/);
+  assert.match(code, /loadFaceApi\(\)/);
+  assert.match(code, /withFaceLandmarks\(\)\.withFaceDescriptors\(\)/);
+  assert.ok(!/blink/i.test(code), "no blink wording in app.js");
+  assert.ok(!/EAR/.test(code), "no EAR in app.js");
 });
 
 test("browser liveness is documented as not spoof-proof", () => {
@@ -438,4 +511,69 @@ test("browser liveness is documented as not spoof-proof", () => {
   const enroll = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
   assert.match(index, /not spoof-proof/i);
   assert.match(enroll, /not strong biometric authentication|not spoof-proof/i);
+});
+
+test("local test mode is gated to localhost localTest=1 and uses testFaceMatch action", () => {
+  const index = fs.readFileSync(path.join(here, "..", "..", "docs", "index.html"), "utf8");
+  assert.match(index, /id="local-test-panel"/);
+  assert.match(index, /id="btn-face-test"/);
+  assert.match(code, /function isLocalTestBuild\(\)/);
+  assert.match(code, /params\.get\("localTest"\) === "1"/);
+  assert.match(code, /host === "localhost" \|\| host === "127\.0\.0\.1" \|\| host === "\[::1\]"/);
+  assert.match(code, /action: "testFaceMatch"/);
+  assert.match(code, /runFaceMatchTest\(\)/);
+  assert.match(code, /action: "mark"/);
+  assert.match(code, /action: "leave"/);
+});
+
+test("local test mode only turns on for local or tunnel hosts with localTest=1", () => {
+  const cases = [
+    ["localhost", "?localTest=1", true],
+    ["127.0.0.1", "?localTest=1", true],
+    ["[::1]", "?localTest=1", true],
+    ["abc.loca.lt", "?localTest=1", true],
+    ["abc.ngrok-free.app", "?localTest=1", true],
+    ["abc.trycloudflare.com", "?localTest=1", true],
+    ["localhost", "", false],
+    ["localhost", "?localTest=0", false],
+    ["example.github.io", "?localTest=1", false],
+    ["evil-ngrok-free.app", "?localTest=1", false],
+    ["notlocalhost", "?localTest=1", false]
+  ];
+  for (const [hostname, search, expected] of cases) {
+    const ctx = loadApp(makeButtons(), { location: { hostname, search } });
+    assert.equal(ctx.LOCAL_TEST_MODE, expected, hostname + search);
+    assert.equal(ctx.isLocalTestBuild(), expected, hostname + search);
+  }
+});
+
+test("wifi verification fetches a teacher-bound gateway token and never trusts browser network data", async () => {
+  const ctx = loadApp(makeButtons());
+  ctx.state.teacher = { teacherId: "T001", name: "Dr Asha Sharma" };
+  ctx.CONFIG.WIFI_VERIFIER_URL = "https://wifi.example/verify";
+  let seenUrl = null;
+  ctx.fetch = (url) => {
+    seenUrl = url;
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: true, token: "signed.token" }) });
+  };
+  const token = await ctx.verifyCollegeWifi({ requireWifi: true }, "T001");
+  assert.equal(token, "signed.token");
+  assert.match(seenUrl, /teacherId=T001/);
+  assert.ok(!/data\.network/.test(code), "must not trust a browser-reported network name");
+  assert.ok(!/network\s*===\s*["']rgmce["']/.test(code), "must not accept a browser network claim");
+});
+
+test("wifi verification rejects a response without a signed token", async () => {
+  const ctx = loadApp(makeButtons());
+  ctx.CONFIG.WIFI_VERIFIER_URL = "https://wifi.example/verify";
+  ctx.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ network: "rgmce" }) });
+  await assert.rejects(
+    () => ctx.verifyCollegeWifi({ requireWifi: true }, "T001"),
+    /college wi-fi/i
+  );
+});
+
+test("mark payload carries the gateway token and no browser network claims", () => {
+  assert.match(code, /payload\.wifiToken\s*=\s*ctx\.wifiToken/);
+  assert.match(code, /verifyCollegeWifi\(ctx\.cfg, state\.teacher\.teacherId\)/);
 });

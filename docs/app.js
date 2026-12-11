@@ -16,10 +16,29 @@ var CONFIG = {
   WINDOW_START_MINUTES: 480,
   WINDOW_END_MINUTES: 900,
   REFRESH_MS: 60000,
-  // Reserved for a future on-campus Wi-Fi verifier (deferred). Leave empty
-  // until that infrastructure exists. See DEPLOYMENT.md.
-  WIFI_VERIFIER_URL: ""
+  // Gateway URL for genuine Wi-Fi verification (e.g. a Cloudflare Worker).
+  // Leave empty until the gateway is deployed and verified. See DEPLOYMENT.md.
+  WIFI_VERIFIER_URL: "https://rgmce-attendance-gateway.ramsinghmhomad.workers.dev"
 };
+
+function isLocalTestBuild() {
+  if (typeof window === "undefined" || !window.location) return false;
+  var host = String(window.location.hostname || "").toLowerCase();
+  // Localhost plus the common HTTPS tunnels used to test the camera on a phone.
+  // These are never the production (GitHub Pages) host.
+  var localHost = host === "localhost" || host === "127.0.0.1" || host === "[::1]" ||
+    host.slice(-8) === ".loca.lt" || host.slice(-15) === ".ngrok-free.app" ||
+    host.slice(-18) === ".trycloudflare.com";
+  if (!localHost) return false;
+  try {
+    var params = new URLSearchParams(window.location.search || "");
+    return params.get("localTest") === "1";
+  } catch (e) {
+    return false;
+  }
+}
+
+var LOCAL_TEST_MODE = isLocalTestBuild();
 
 var state = {
   teacher: null,
@@ -404,120 +423,122 @@ function loadFaceApi() {
     script.async = true;
     script.onload = function () {
       if (typeof faceapi === "undefined") {
-        fail("Face model library failed to initialise.");
+        fail("Face model library failed to initialise (faceapi undefined).");
         return;
       }
-      faceapi.nets.tinyFaceDetector.loadFromUri(FACE.modelUrl)
-        .then(function () { return faceapi.nets.faceLandmark68Net.loadFromUri(FACE.modelUrl); })
-        .then(function () { return faceapi.nets.faceRecognitionNet.loadFromUri(FACE.modelUrl); })
-        .then(function () { FACE.loaded = true; resolve(); })
-        .catch(function () {
-          fail("Face models are not installed. Please contact the administrator.");
+      var steps = [
+        { name: "tiny_face_detector", load: function () { return faceapi.nets.tinyFaceDetector.loadFromUri(FACE.modelUrl); } },
+        { name: "face_landmark_68", load: function () { return faceapi.nets.faceLandmark68Net.loadFromUri(FACE.modelUrl); } },
+        { name: "face_recognition", load: function () { return faceapi.nets.faceRecognitionNet.loadFromUri(FACE.modelUrl); } }
+      ];
+      var i = 0;
+      function next() {
+        if (i >= steps.length) { FACE.loaded = true; resolve(); return; }
+        var step = steps[i];
+        faceStatus("Loading face models (" + (i + 1) + "/3: " + step.name + ")...");
+        step.load().then(function () { i++; next(); }).catch(function (err) {
+          var msg = (err && (err.message || err.toString())) || String(err);
+          console.error("Face model load failed:", step.name, err);
+          fail("Model load failed (" + (i + 1) + "/3 " + step.name + "): " + msg);
         });
+      }
+      next();
     };
     script.onerror = function () {
-      fail("Face model library could not be loaded. Please contact the administrator.");
+      fail("Face model library could not be loaded from " + FACE.libUrl + ".");
     };
     document.head.appendChild(script);
   });
   return FACE.loading;
 }
 
-function eyeAspectRatio(pts) {
-  function d(a, b) {
-    var dx = a.x - b.x, dy = a.y - b.y;
-    return Math.sqrt(dx * dx + dy * dy);
-  }
-  var v1 = d(pts[1], pts[5]);
-  var v2 = d(pts[2], pts[4]);
-  var h = d(pts[0], pts[3]);
-  if (!h) return 0;
-  return (v1 + v2) / (2 * h);
+function createStableFaceCapture() {
+  var STABLE_FRAMES_REQUIRED = 3;
+  var stableCount = 0;
+  return {
+    observe: function (faceCount) {
+      if (faceCount === 1) { stableCount++; } else { stableCount = 0; }
+      return { stableCount: stableCount, ready: stableCount >= STABLE_FRAMES_REQUIRED, required: STABLE_FRAMES_REQUIRED };
+    },
+    reset: function () { stableCount = 0; },
+    required: STABLE_FRAMES_REQUIRED
+  };
 }
 
-function captureFaceDescriptor(video, session) {
-  return new Promise(function (resolve, reject) {
-    var start = Date.now();
-    var eyesClosed = false;
-    var blinked = false;
-    var closedFrames = 0;
-    var openFrames = 0;
-    var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+  function captureFaceDescriptor(video, session) {
+    return new Promise(function (resolve, reject) {
+      var start = Date.now();
+      var stability = createStableFaceCapture();
+      var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
 
-    function stop(err, descriptor) {
-      if (session.done) return;
-      session.done = true;
-      if (err) reject(err); else resolve(descriptor);
-    }
-
-    function tick() {
-      if (session.done) return;
-      if (Date.now() - start > 20000) {
-        stop(new Error("Face verification timed out. Please try again."));
-        return;
+      function stop(err, descriptor) {
+        if (session.done) return;
+        session.done = true;
+        if (err) reject(err); else resolve(descriptor);
       }
-      faceapi.detectAllFaces(video, options).withFaceLandmarks()
-        .then(function (results) {
-          if (!results || results.length === 0) {
-            faceStatus("No face detected. Move closer and face the camera.");
-            setTimeout(tick, 350);
-            return;
-          }
-          if (results.length > 1) {
-            faceStatus("Multiple faces detected. Only you should be visible.");
-            setTimeout(tick, 350);
-            return;
-          }
-          faceStatus(blinked ? "Checking identity..." : "Face detected. Please blink.");
-          var lm = results[0].landmarks;
-          // Check both eyes separately. Averaging them lets a wink pass, and
-          // requiring consecutive frames reduces false positives.
-          var bothClosed = eyeAspectRatio(lm.getLeftEye()) < 0.20 &&
-            eyeAspectRatio(lm.getRightEye()) < 0.20;
-          var bothOpen = eyeAspectRatio(lm.getLeftEye()) > 0.25 &&
-            eyeAspectRatio(lm.getRightEye()) > 0.25;
-          if (bothClosed) {
-            closedFrames++;
-            openFrames = 0;
-          } else if (bothOpen) {
-            openFrames++;
-            closedFrames = 0;
-          } else {
-            closedFrames = 0;
-            openFrames = 0;
-          }
-          if (closedFrames >= 2) eyesClosed = true;
-          if (eyesClosed && openFrames >= 2) blinked = true;
 
-          if (!blinked) {
-            setTimeout(tick, 350);
-            return;
-          }
-          // Re-check that exactly one face is still visible before capturing.
-          faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptor()
-            .then(function (singles) {
-              if (!singles || singles.length === 0) {
-                faceStatus("Face lost. Hold still.");
-                setTimeout(tick, 350);
-                return;
-              }
-              if (singles.length > 1) {
-                faceStatus("Multiple faces detected. Only you should be visible.");
-                setTimeout(tick, 350);
-                return;
-              }
-              stop(null, Array.prototype.slice.call(singles[0].descriptor));
-            })
-            .catch(function () { setTimeout(tick, 350); });
-        })
-        .catch(function () {
-          faceStatus("Face model error. Retrying...");
-          setTimeout(tick, 500);
-        });
-    }
-    tick();
-  });
-}
+      function tick() {
+        if (session.done) return;
+        if (Date.now() - start > 20000) {
+          stop(new Error("Face verification timed out. Please try again."));
+          return;
+        }
+        if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+          faceStatus("Starting camera...");
+          setTimeout(tick, 150);
+          return;
+        }
+        faceapi.detectAllFaces(video, options).withFaceLandmarks()
+          .then(function (results) {
+            if (!results || results.length === 0) {
+              faceStatus("No face detected. Move closer and face the camera.");
+              stability.reset();
+              setTimeout(tick, 150);
+              return;
+            }
+            if (results.length > 1) {
+              faceStatus("Multiple faces detected. Only you should be visible.");
+              stability.reset();
+              setTimeout(tick, 150);
+              return;
+            }
+            var stable = stability.observe(1);
+            if (!stable.ready) {
+              faceStatus("Detecting face... hold still (" + stable.stableCount + "/" + stable.required + ")");
+              setTimeout(tick, 150);
+              return;
+            }
+            faceStatus("Capturing face...");
+            // Re-check that exactly one face is still visible before capturing.
+            faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptors()
+              .then(function (singles) {
+                if (!singles || singles.length === 0) {
+                  faceStatus("Face lost. Hold still.");
+                  stability.reset();
+                  setTimeout(tick, 150);
+                  return;
+                }
+                if (singles.length > 1) {
+                  faceStatus("Multiple faces detected. Only you should be visible.");
+                  stability.reset();
+                  setTimeout(tick, 150);
+                  return;
+                }
+                stop(null, Array.prototype.slice.call(singles[0].descriptor));
+              })
+              .catch(function () { setTimeout(tick, 150); });
+          })
+          .catch(function (err) {
+            var msg = (err && (err.message || err.toString())) || String(err);
+            console.error("Face detect error:", err);
+            faceStatus("Model error: " + msg);
+            stability.reset();
+            setTimeout(tick, 800);
+          });
+      }
+      tick();
+    });
+  }
 
 function openFaceCamera() {
   return new Promise(function (resolve, reject) {
@@ -583,23 +604,29 @@ function verifyFace() {
   return loadFaceApi().then(openFaceCamera);
 }
 
-// Extensible hook for a future on-campus Wi-Fi verifier. Today it is deferred:
-// CONFIG.WIFI_VERIFIER_URL is empty and REQUIRE_WIFI stays "no" on the server.
-function verifyCollegeWifi(cfg) {
-  if (!cfg || !cfg.requireWifi) return Promise.resolve(true);
+// Wi-Fi verification is done by a gateway, not the browser. The browser only
+// fetches a short-lived, teacher-bound token from the gateway (a Cloudflare
+// Worker). The gateway reads the real connecting public IP and only issues a
+// token when that IP is on the college allowlist; Apps Script then verifies the
+// token's HMAC server-side. The browser never proves its own SSID/IP/MAC.
+function verifyCollegeWifi(cfg, teacherId) {
+  if (!cfg || !cfg.requireWifi) return Promise.resolve(null);
   if (!CONFIG.WIFI_VERIFIER_URL) {
     return Promise.reject(new Error("College Wi-Fi verification is not configured yet."));
   }
-  return fetch(CONFIG.WIFI_VERIFIER_URL, { method: "GET", cache: "no-store" })
+  var id = teacherId || (state.teacher && state.teacher.teacherId) || "";
+  if (!id) return Promise.reject(new Error("Teacher ID is required for Wi-Fi verification."));
+  var sep = CONFIG.WIFI_VERIFIER_URL.indexOf("?") >= 0 ? "&" : "?";
+  var url = CONFIG.WIFI_VERIFIER_URL + sep + "teacherId=" + encodeURIComponent(id);
+  return fetch(url, { method: "GET", cache: "no-store", credentials: "omit" })
     .then(function (res) {
-      if (!res.ok) throw new Error("College Wi-Fi verification failed.");
-      return res.json();
-    })
-    .then(function (data) {
-      if (!data || data.network !== "rgmce") {
-        throw new Error("Please connect to RGMCE College Wi-Fi to mark your attendance.");
-      }
-      return true;
+      return res.json().catch(function () { return null; }).then(function (data) {
+        if (!res.ok || !data || data.ok !== true || !data.token) {
+          var msg = (data && data.error) || "Please connect to RGMCE College Wi-Fi to mark your attendance.";
+          throw new Error(msg);
+        }
+        return data.token;
+      });
     });
 }
 
@@ -634,7 +661,10 @@ function markAttendance(type) {
     .then(function (ctx) {
       if (!ctx.cfg.requireWifi) return ctx;
       showMessage("Checking college Wi-Fi...", "info");
-      return verifyCollegeWifi(ctx.cfg).then(function () { return ctx; });
+      return verifyCollegeWifi(ctx.cfg, state.teacher.teacherId).then(function (token) {
+        ctx.wifiToken = token;
+        return ctx;
+      });
     })
     .then(function (ctx) {
       showMessage("Getting your location...", "info");
@@ -649,6 +679,7 @@ function markAttendance(type) {
           accuracy: coords.accuracy
         };
         if (ctx.descriptor) payload.descriptor = ctx.descriptor;
+        if (ctx.wifiToken) payload.wifiToken = ctx.wifiToken;
         return callBackend(payload);
       });
     })
@@ -679,6 +710,61 @@ function markLeave() {
     })
     .catch(function (err) {
       showMessage(err.message, "error");
+      return null;
+    })
+    .then(function () {
+      state.busy = false;
+      updateActionButtons(state.todayData);
+    });
+}
+
+function isLocalTestMode() {
+  return LOCAL_TEST_MODE === true;
+}
+
+function renderLocalTestMode() {
+  var panel = $("local-test-panel");
+  if (!panel) return;
+  panel.classList.toggle("hidden", !isLocalTestMode());
+  var note = $("local-test-note");
+  if (note) note.textContent = "LOCAL TEST MODE (localhost ?localTest=1): face match test only. No Attendance/Leaves records are written.";
+}
+
+function formatDistance(value) {
+  if (typeof value !== "number" || !isFinite(value)) return "-";
+  return value.toFixed(4);
+}
+
+function runFaceMatchTest() {
+  if (!isLocalTestMode() || state.busy || !state.teacher) return;
+  state.busy = true;
+  updateActionButtons(state.todayData);
+  var resultEl = $("face-test-result");
+  if (resultEl) resultEl.textContent = "Capturing face for local test...";
+  showMessage("Local test: capturing face...", "info");
+
+  verifyFace()
+    .then(function (descriptor) {
+      showMessage("Local test: checking registered template...", "info");
+      return callBackend({
+        action: "testFaceMatch",
+        teacherId: state.teacher.teacherId,
+        descriptor: descriptor
+      });
+    })
+    .then(function (data) {
+      var distance = formatDistance(data.distance);
+      var threshold = formatDistance(data.threshold);
+      var text = (data.result || (data.match ? "MATCH" : "NO_MATCH")) +
+        " (distance " + distance + ", threshold " + threshold + "). No attendance was written.";
+      if (resultEl) resultEl.textContent = text;
+      showMessage(text, data.match ? "success" : "error");
+      return data;
+    })
+    .catch(function (err) {
+      var text = "Face test error: " + (err && err.message ? err.message : String(err));
+      if (resultEl) resultEl.textContent = text;
+      showMessage(text, "error");
       return null;
     })
     .then(function () {
@@ -754,6 +840,11 @@ function init() {
     btnLeave.onclick = null;
     btnLeave.addEventListener("click", function () { markLeave(); });
   }
+  var btnFaceTest = $("btn-face-test");
+  if (btnFaceTest) {
+    btnFaceTest.onclick = null;
+    btnFaceTest.addEventListener("click", function () { runFaceMatchTest(); });
+  }
 
   var btnChange = $("btn-change");
   if (btnChange) {
@@ -769,7 +860,8 @@ function init() {
 
 function boot() {
   showView("view-loading");
-  $("loading-text").textContent = "Loading…";
+  $("loading-text").textContent = "Loading...";
+  renderLocalTestMode();
 
   if (!CONFIG.ENDPOINT) {
     showFatal(new Error(
@@ -796,7 +888,7 @@ function boot() {
     return;
   }
 
-  $("loading-text").textContent = "Checking your saved Teacher ID…";
+  $("loading-text").textContent = "Checking your saved Teacher ID...";
   identify(saved)
     .then(function (teacher) {
       enterTeacher(teacher, false);

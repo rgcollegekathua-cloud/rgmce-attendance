@@ -176,9 +176,10 @@ at the test deployment.
 
 ## Optional — enable face verification
 
-Face verification ships **disabled**. Do not enable it until enrollment works on a
-real phone with a real teacher, and the administrator approves it. `setup()` adds a
-private `Faces` sheet and the new `Config` keys; existing data is untouched.
+Face verification ships **disabled** (`REQUIRE_FACE = no`). Do not enable it
+globally until **every active teacher** has a usable template. With only T002
+enrolled, keep it off: enabling now would block every other teacher. `setup()`
+adds a private `Faces` sheet and the new `Config` keys; existing data is untouched.
 
 1. **Face assets are bundled (already in the repo).** `docs/vendor/face-api.js` and
    `docs/models/*` are version-pinned (`@vladmandic/face-api` 1.7.15, ~8 MB).
@@ -189,7 +190,7 @@ private `Faces` sheet and the new `Config` keys; existing data is untouched.
      `function makeToken() { return createEnrollmentToken('T001'); }`
    - Copy the returned token. It is valid for **15 minutes** and works **once**.
    - Open `https://YOUR-SITE/enroll.html`, enter the Teacher ID and token, tick the
-     consent box, and capture the face (one face, then blink with both eyes).
+     consent box, and capture the face (one face, hold still until captured).
    - The template is saved in the private `Faces` sheet.
 3. **Test with the gate off:** check in normally with `REQUIRE_FACE = no`.
 4. **Enable the gate only after successful testing and approval:** set
@@ -198,6 +199,27 @@ private `Faces` sheet and the new `Config` keys; existing data is untouched.
    - a different face → rejected;
    - no face / camera denied → rejected.
 5. To re-enroll, generate a new token (old templates are replaced for that teacher).
+
+### Check coverage before enabling globally
+
+Run `getFaceEnrollmentCoverage()` in the Apps Script editor. It returns
+`{ ok, total, enrolled, missing, invalid }` and changes nothing. Set
+`REQUIRE_FACE = yes` only when `ok` is `true` for all active teachers. If it is
+enabled early, teachers with no/invalid template are rejected (fail-safe) rather
+than silently allowed through, but the requirement is to enroll everyone first.
+
+### Local face match test (never on production)
+
+The frontend shows a **TEST FACE MATCH (NO WRITE)** panel only on `localhost` with
+`?localTest=1` (or a local HTTPS tunnel used for phone testing). It calls the
+`testFaceMatch` action, which compares a capture with the stored template and
+**never writes Attendance or Leaves**.
+
+`testFaceMatch` is a matching oracle, so it is **disabled** unless
+`ENABLE_FACE_TEST = yes` in `Config` (default `no`). Keep it `no` on the live
+deployment. To test on a phone, deploy a **separate test backend copy** pointed at a
+**test spreadsheet**, set `ENABLE_FACE_TEST = yes` there, and point a local copy of
+`docs/app.js` at that test Web App URL. Never enable it on the production endpoint.
 
 ### Delete a teacher's face template
 
@@ -231,10 +253,10 @@ sheet after a backup).
 
 ### Security limitations (must be communicated)
 
-- Liveness/blink detection runs on the phone and is **not spoof-proof**; a video
-  replay or virtual camera can defeat it. The final capture rechecks that exactly
-  one face is visible and the blink check uses both eyes over consecutive frames,
-  which reduces casual spoofing but does not stop a determined replay.
+- The browser capture is **not spoof-proof**; a video replay or virtual camera can
+  defeat it. The capture requires one face to remain stable across consecutive
+  frames and rechecks that exactly one face is still visible before using the
+  descriptor, which reduces accidental captures but does not stop a determined replay.
 - The server only compares a submitted vector with the enrolled template. A direct
   API caller can submit a fabricated descriptor, so this is **a deterrent and an
   audit aid, not strong biometric authentication**.
@@ -247,17 +269,58 @@ weak accuracy, and rejects coordinates outside the configured radius. However, t
 coordinates still come from the phone and **can be spoofed**. Treat GPS as a
 deterrent and an audit trail, not proof of physical presence.
 
-## College Wi-Fi verification — not included
+## College Wi-Fi verification (Cloudflare Worker gateway)
 
-Wi-Fi verification is deferred. Browsers cannot read the SSID, and a GitHub Pages
-site cannot call a local HTTP service (mixed content / private-network rules).
-Reliable verification needs an on-campus device with a trusted HTTPS certificate and
-split-horizon DNS.
+Wi-Fi is verified **server-side from the real connecting public IP**, never from
+anything the browser reports (SSID, local IP or MAC). The flow is:
 
-- Keep `REQUIRE_WIFI = no`.
-- If it is accidentally set to `yes`, the backend **rejects** marks with a clear
-  "Wi-Fi verification is not available" message. It never silently passes.
-- Do not attempt unreliable browser-based SSID detection.
+1. The browser calls the gateway Worker (`cloudflare/wifi-verify-worker.mjs`).
+2. Cloudflare sets `CF-Connecting-IP` to the true public IP of the connection; a
+   page script cannot forge it.
+3. If that IP is on the configurable `ALLOWED_IPS` list, the Worker mints a
+   short-lived token bound to the Teacher ID and signed with
+   `WIFI_TOKEN_SECRET` (HMAC-SHA256).
+4. Apps Script verifies the token server-side: signature, teacher binding,
+   expiry, and a single-use nonce. A direct call to the Apps Script write
+   endpoint has no valid token, so the Wi-Fi check cannot be bypassed.
+
+### What is already implemented locally
+- `cloudflare/wifi-verify-worker.mjs` - the gateway (allowlist + token minting).
+- Apps Script `verifyWifiEvidence_` - HMAC/claims/nonce verification; fails
+  closed when the server secret is missing.
+- Frontend `verifyCollegeWifi` - fetches the token and sends it with the mark.
+- Regression tests cover the gate, forgery, wrong teacher, expiry, the TTL cap,
+  replay, a missing secret, and direct-endpoint bypass.
+
+### Remaining manual setup (cannot be done from this repo alone)
+1. Create a Cloudflare account, install Wrangler, and deploy the Worker in
+   `cloudflare/wifi-verify-worker.mjs` (module syntax).
+2. Set Worker secrets/variables:
+   - `WIFI_TOKEN_SECRET` - long random value (for example `openssl rand -hex 32`).
+   - `ALLOWED_IPS` - the college's public egress IP(s), comma/space separated.
+     IPv4 CIDR is allowed (for example `203.0.113.0/24`); list IPv6 exactly.
+     This is configurable and is **not assumed static** - update it when the ISP
+     changes the college's public IP.
+   - `TOKEN_TTL_SECONDS` - optional, 30-600, default 120. Do not exceed the
+     backend `WIFI_TOKEN_TTL_S` value.
+   - `ALLOWED_ORIGIN` - optional, set to the GitHub Pages origin.
+3. In Apps Script: Project Settings -> Script Properties -> add
+   `WIFI_TOKEN_SECRET` with the **same** value as the Worker.
+4. Paste the deployed Worker URL into `CONFIG.WIFI_VERIFIER_URL` in
+   `docs/app.js` and redeploy the site.
+5. From a campus device, load a "what is my IP" page to find the college's real
+   public egress IP and put it in `ALLOWED_IPS`.
+6. Verify end to end: from campus Wi-Fi the gateway returns a token and a mark
+   succeeds; from mobile data it returns 403 and the mark is rejected. Only then
+   set `REQUIRE_WIFI = yes` in `Config`.
+
+Until steps 1-6 are done, keep `REQUIRE_WIFI = no`. If it is set to `yes` without
+the secret/gateway, every mark fails closed with a clear configuration message; it
+never silently passes. Do not claim Wi-Fi works until the step 6 check succeeds.
+
+Automatic Leave is independent of face and Wi-Fi: `autoMarkAbsentAsLeave` keeps
+running from its existing time-driven trigger without any descriptor or Wi-Fi token.
+Do not add face/Wi-Fi requirements to that handler.
 
 ## Ongoing tasks (the admin's routine)
 

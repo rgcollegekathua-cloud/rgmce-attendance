@@ -57,8 +57,8 @@
   <footer class="site-footer">
     <p class="small">
       Only a mathematical face template is stored (in the private Faces sheet), never a
-      photograph. Processing happens on this device. Client-side liveness checks are not
-      spoof-proof; this system is a deterrent, not strong biometric authentication.
+      photograph. Processing happens on this device. This is a deterrent, not spoof-proof
+      biometric authentication.
     </p>
   </footer>
 
@@ -98,26 +98,41 @@
         script.src = LIB_URL;
         script.async = true;
         script.onload = function () {
-          if (typeof faceapi === "undefined") { reject(new Error("Face library failed to load.")); return; }
-          faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL)
-            .then(function () { return faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL); })
-            .then(function () { return faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL); })
-            .then(resolve)
-            .catch(function () { reject(new Error("Face models are not installed under docs/models/.")); });
+          if (typeof faceapi === "undefined") { reject(new Error("Face library failed to load (faceapi undefined).")); return; }
+          var steps = [
+            { name: "tiny_face_detector", load: function () { return faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL); } },
+            { name: "face_landmark_68", load: function () { return faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL); } },
+            { name: "face_recognition", load: function () { return faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL); } }
+          ];
+          var i = 0;
+          function next() {
+            if (i >= steps.length) { resolve(); return; }
+            var step = steps[i];
+            setStatus("Loading face models (" + (i + 1) + "/3: " + step.name + ")...");
+            step.load().then(function () { i++; next(); }).catch(function (err) {
+              var msg = (err && (err.message || err.toString())) || String(err);
+              console.error("Face model load failed:", step.name, err);
+              reject(new Error("Model load failed (" + (i + 1) + "/3 " + step.name + "): " + msg));
+            });
+          }
+          next();
         };
-        script.onerror = function () { reject(new Error("Face library not found under docs/vendor/.")); };
+        script.onerror = function () { reject(new Error("Face library not found at " + LIB_URL + ".")); };
         document.head.appendChild(script);
       });
     }
 
-    function eyeAspectRatio(pts) {
-      function d(a, b) {
-        var dx = a.x - b.x, dy = a.y - b.y;
-        return Math.sqrt(dx * dx + dy * dy);
-      }
-      var h = d(pts[0], pts[3]);
-      if (!h) return 0;
-      return (d(pts[1], pts[5]) + d(pts[2], pts[4])) / (2 * h);
+    function createStableFaceCapture() {
+      var STABLE_FRAMES_REQUIRED = 3;
+      var stableCount = 0;
+      return {
+        observe: function (faceCount) {
+          if (faceCount === 1) { stableCount++; } else { stableCount = 0; }
+          return { stableCount: stableCount, ready: stableCount >= STABLE_FRAMES_REQUIRED, required: STABLE_FRAMES_REQUIRED };
+        },
+        reset: function () { stableCount = 0; },
+        required: STABLE_FRAMES_REQUIRED
+      };
     }
 
     function stopCamera() {
@@ -134,45 +149,40 @@
     function captureDescriptor(video) {
       return new Promise(function (resolve, reject) {
         var start = Date.now();
-        var eyesClosed = false;
-        var blinked = false;
-        var closedFrames = 0;
-        var openFrames = 0;
+        var stability = createStableFaceCapture();
         var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
 
         function tick() {
           if (session.done) { reject(new Error("Cancelled.")); return; }
           if (Date.now() - start > 20000) { reject(new Error("Timed out. Please try again.")); return; }
+          if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+            setCameraStatus("Starting camera...");
+            setTimeout(tick, 150);
+            return;
+          }
           faceapi.detectAllFaces(video, options).withFaceLandmarks().then(function (results) {
-            if (!results || results.length === 0) { setCameraStatus("No face detected. Move closer."); setTimeout(tick, 350); return; }
-            if (results.length > 1) { setCameraStatus("Multiple faces detected. Only the teacher should be visible."); setTimeout(tick, 350); return; }
-            setCameraStatus(blinked ? "Capturing..." : "Face detected. Please blink.");
-            var lm = results[0].landmarks;
-            // Check both eyes separately and require consecutive frames so a
-            // wink or a single noisy frame does not count as a blink.
-            var bothClosed = eyeAspectRatio(lm.getLeftEye()) < 0.20 &&
-              eyeAspectRatio(lm.getRightEye()) < 0.20;
-            var bothOpen = eyeAspectRatio(lm.getLeftEye()) > 0.25 &&
-              eyeAspectRatio(lm.getRightEye()) > 0.25;
-            if (bothClosed) {
-              closedFrames++;
-              openFrames = 0;
-            } else if (bothOpen) {
-              openFrames++;
-              closedFrames = 0;
-            } else {
-              closedFrames = 0;
-              openFrames = 0;
+            if (!results || results.length === 0) { setCameraStatus("No face detected. Move closer."); stability.reset(); setTimeout(tick, 150); return; }
+            if (results.length > 1) { setCameraStatus("Multiple faces detected. Only the teacher should be visible."); stability.reset(); setTimeout(tick, 150); return; }
+            var stable = stability.observe(1);
+            if (!stable.ready) {
+              setCameraStatus("Detecting face... hold still (" + stable.stableCount + "/" + stable.required + ")");
+              setTimeout(tick, 150);
+              return;
             }
-            if (closedFrames >= 2) eyesClosed = true;
-            if (eyesClosed && openFrames >= 2) blinked = true;
-            if (!blinked) { setTimeout(tick, 350); return; }
-            faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptor().then(function (singles) {
-              if (!singles || singles.length === 0) { setCameraStatus("Face lost. Hold still."); setTimeout(tick, 350); return; }
-              if (singles.length > 1) { setCameraStatus("Multiple faces detected. Only the teacher should be visible."); setTimeout(tick, 350); return; }
+            setCameraStatus("Capturing face...");
+            // Re-check that exactly one face is still visible before capturing.
+            faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptors().then(function (singles) {
+              if (!singles || singles.length === 0) { setCameraStatus("Face lost. Hold still."); stability.reset(); setTimeout(tick, 150); return; }
+              if (singles.length > 1) { setCameraStatus("Multiple faces detected. Only the teacher should be visible."); stability.reset(); setTimeout(tick, 150); return; }
               resolve(Array.prototype.slice.call(singles[0].descriptor));
-            }).catch(function () { setTimeout(tick, 350); });
-          }).catch(function () { setCameraStatus("Model error. Retrying..."); setTimeout(tick, 500); });
+            }).catch(function () { setTimeout(tick, 150); });
+          }).catch(function (err) {
+            var msg = (err && (err.message || err.toString())) || String(err);
+            console.error("Face detect error:", err);
+            setCameraStatus("Model error: " + msg);
+            stability.reset();
+            setTimeout(tick, 800);
+          });
         }
         tick();
       });
@@ -213,12 +223,12 @@
         });
       }).then(function (data) {
         $("done-card").classList.remove("hidden");
-        var doneText = "Face registered for " + data.teacherId + " at " + data.registeredAt + ".";
+        var doneText = "Enrollment successful. Face registered for " + data.teacherId + " at " + data.registeredAt + ".";
         if (data.tokenRetired === false) {
           doneText += " Warning: the enrollment token could not be retired. Ask the administrator to revoke or replace it.";
         }
         $("done-text").textContent = doneText;
-        setStatus("");
+        setStatus("Enrollment successful.");
       }).catch(function (err) {
         stopCamera();
         setStatus(err && err.message ? err.message : String(err));

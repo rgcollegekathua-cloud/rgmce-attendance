@@ -70,6 +70,12 @@
       <p class="action-note" id="action-note"></p>
       <p class="window-status" id="window-status"></p>
 
+      <div id="local-test-panel" class="hidden">
+        <p class="hint small" id="local-test-note">LOCAL TEST MODE: face test only. No attendance/leave is written.</p>
+        <button id="btn-face-test" class="btn btn-secondary">TEST FACE MATCH (NO WRITE)</button>
+        <p class="hint small" id="face-test-result"></p>
+      </div>
+
       <button id="btn-arrival" class="btn btn-arrival">CHECK IN</button>
       <button id="btn-departure" class="btn btn-departure">CHECK OUT</button>
       <button id="btn-leave" class="btn btn-secondary">MARK LEAVE</button>
@@ -93,7 +99,7 @@
       </div>
       <p class="hint small">
         Camera processing stays on this phone. Only a face template is sent.
-        Blink checks deter simple spoofing but are not spoof-proof.
+        This is a deterrent, not spoof-proof biometric authentication.
       </p>
       <button id="face-retry" class="btn btn-secondary">Cancel</button>
     </div>

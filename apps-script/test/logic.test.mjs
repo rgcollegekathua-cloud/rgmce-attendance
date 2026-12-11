@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
@@ -120,8 +121,12 @@ class MockSheet {
   }
 }
 
-function makeContext({ nowIso, teachers, attendance, config, leaves }) {
+function makeContext({ nowIso, teachers, attendance, config, leaves, scriptProps }) {
   let nowMs = new Date(nowIso).getTime();
+  const props = Object.assign(
+    { SPREADSHEET_ID: "SPREAD123", WIFI_TOKEN_SECRET: "test-wifi-secret" },
+    scriptProps || {}
+  );
   const sheets = {
     Teachers: new MockSheet("Teachers", teachers),
     Attendance: new MockSheet("Attendance", attendance),
@@ -148,7 +153,10 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
     Date: MockDate,
     PropertiesService: {
       getScriptProperties() {
-        return { getProperty: () => "SPREAD123", setProperty: () => {} };
+        return {
+          getProperty: (k) => (Object.prototype.hasOwnProperty.call(props, k) ? props[k] : null),
+          setProperty: (k, v) => { props[k] = v; }
+        };
       }
     },
     CacheService: {
@@ -217,7 +225,22 @@ function makeContext({ nowIso, teachers, attendance, config, leaves }) {
         }
         return formatDateMock(date, tz, pattern);
       },
-      getUuid() { return "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"; }
+      getUuid() { return "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"; },
+      base64Encode(data) {
+        const buf = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+        return buf.toString("base64");
+      },
+      base64Decode(str) {
+        return Array.from(Buffer.from(String(str), "base64"));
+      },
+      computeHmacSha256Signature(value, key) {
+        const msg = typeof value === "string" ? Buffer.from(value, "utf8") : Buffer.from(value);
+        const k = typeof key === "string" ? Buffer.from(key, "utf8") : Buffer.from(key);
+        return Array.from(crypto.createHmac("sha256", k).update(msg).digest());
+      },
+      newBlob(bytes) {
+        return { getDataAsString: () => Buffer.from(bytes).toString("utf8") };
+      }
     },
     ContentService: {
       MimeType: { JSON: "application/json" },
@@ -248,6 +271,37 @@ function call(ctx, payload) {
   const body = Object.assign({}, payload);
   if (body.action === "mark" && body.accuracy === undefined) body.accuracy = 25;
   return post(ctx, body);
+}
+
+function b64url(buf) {
+  return Buffer.from(buf)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+// Mirrors the Cloudflare Worker's token format: base64url(claimsJSON).HMAC.
+function mintWifiToken(secret, claims) {
+  const payload = b64url(Buffer.from(JSON.stringify(claims), "utf8"));
+  const sig = b64url(crypto.createHmac("sha256", secret).update(payload, "utf8").digest());
+  return payload + "." + sig;
+}
+
+function nowSec(ctx) {
+  return Math.floor(ctx.Date.now() / 1000);
+}
+
+function validWifiClaims(ctx, tid) {
+  const iat = nowSec(ctx);
+  return {
+    v: 1,
+    tid,
+    ip: "203.0.113.7",
+    iat,
+    exp: iat + 120,
+    nonce: "n" + Math.random().toString(16).slice(2, 12)
+  };
 }
 
 const TEACHERS = [
@@ -310,7 +364,8 @@ function fresh(overrides = {}) {
     teachers: overrides.teachers || TEACHERS,
     attendance: overrides.attendance || [ATTENDANCE_HEADER.slice()],
     config: overrides.config || CONFIG_SHEET,
-    leaves: overrides.leaves
+    leaves: overrides.leaves,
+    scriptProps: overrides.scriptProps
   });
 }
 
@@ -728,6 +783,10 @@ const CONFIG_FACE_ON = [
   ["FACE_MATCH_THRESHOLD", 0.6]
 ];
 
+// The no-write face test is disabled unless explicitly enabled. This mirrors a
+// separate test deployment; the production endpoint keeps the default "no".
+const CONFIG_FACE_TEST_ON = CONFIG_FACE_ON.concat([["ENABLE_FACE_TEST", "yes"]]);
+
 const CONFIG_WIFI_ON = [
   ["Key", "Value"],
   ["COLLEGE_LAT", 32.7],
@@ -822,16 +881,229 @@ test("face gate allows a matching descriptor and records On time", () => {
   assert.equal(ctx._sheets.Attendance.data[1][9], "On time");
 });
 
-test("wifi gate is never reported as passed while deferred", () => {
+// Both face and Wi-Fi enforced together, to prove all three checks must pass.
+const CONFIG_ALL_ON = CONFIG_WIFI_ON.concat([
+  ["REQUIRE_FACE", "yes"],
+  ["FACE_MATCH_THRESHOLD", 0.6]
+]);
+
+// --- Wi-Fi gateway gate (genuine server-side verification) ---
+
+test("wifi gate rejects a mark with no proof token (direct endpoint bypass)", () => {
   const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const before = ctx._sheets.Attendance.data.length;
   const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
   assert.equal(res.ok, false);
-  assert.match(res.error, /wi-fi verification is not available/i);
+  assert.equal(res.code, "WIFI_TOKEN_REQUIRED");
+  assert.equal(ctx._sheets.Attendance.data.length, before, "no attendance may be written without Wi-Fi proof");
+});
+
+test("wifi gate rejects a forged token signature", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const good = mintWifiToken("test-wifi-secret", validWifiClaims(ctx, "T001"));
+  const forged = good.slice(0, good.length - 4) + "AAAA";
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: forged });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "WIFI_TOKEN_INVALID");
+});
+
+test("wifi gate rejects a token signed with a different secret", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const claims = validWifiClaims(ctx, "T001");
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: mintWifiToken("attacker-secret", claims) });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "WIFI_TOKEN_INVALID");
+});
+
+test("wifi gate rejects a token minted for another teacher", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const claims = validWifiClaims(ctx, "T003");
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: mintWifiToken("test-wifi-secret", claims) });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "WIFI_TOKEN_WRONG_TEACHER");
+});
+
+test("wifi gate rejects an expired token", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const claims = validWifiClaims(ctx, "T001");
+  claims.iat = nowSec(ctx) - 600;
+  claims.exp = nowSec(ctx) - 300;
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: mintWifiToken("test-wifi-secret", claims) });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "WIFI_TOKEN_EXPIRED");
+});
+
+test("wifi gate rejects a token whose lifetime exceeds the configured maximum", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const claims = validWifiClaims(ctx, "T001");
+  claims.exp = claims.iat + 3600;
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: mintWifiToken("test-wifi-secret", claims) });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "WIFI_TOKEN_INVALID");
+});
+
+test("wifi gate accepts a valid token and records attendance", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const token = mintWifiToken("test-wifi-secret", validWifiClaims(ctx, "T001"));
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: token });
+  assert.equal(res.ok, true);
+  assert.equal(ctx._sheets.Attendance.data.length, 2);
+  assert.equal(ctx._sheets.Attendance.data[1][9], "On time");
+});
+
+test("wifi token is single-use (replay is rejected)", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON });
+  const token = mintWifiToken("test-wifi-secret", validWifiClaims(ctx, "T001"));
+  const first = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: token });
+  assert.equal(first.ok, true);
+  const second = call(ctx, { action: "mark", teacherId: "T001", type: "departure", lat: 32.7, lng: 75.3, wifiToken: token });
+  assert.equal(second.ok, false);
+  assert.equal(second.code, "WIFI_TOKEN_REPLAYED");
+});
+
+test("wifi gate fails closed when the server secret is missing", () => {
+  const ctx = fresh({ config: CONFIG_WIFI_ON, scriptProps: { WIFI_TOKEN_SECRET: "" } });
+  const claims = validWifiClaims(ctx, "T001");
+  const res = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: mintWifiToken("", claims) });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "WIFI_NOT_CONFIGURED");
 });
 
 test("wifi check is skipped while REQUIRE_WIFI is off", () => {
   const res = call(fresh(), { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3 });
   assert.equal(res.ok, true);
+});
+
+test("all three checks are required: GPS, face and Wi-Fi must all pass", () => {
+  const ctx = fresh({ config: CONFIG_ALL_ON });
+  const enroll = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token: enroll, consent: true, descriptor: vec(0.1) });
+  const token = mintWifiToken("test-wifi-secret", validWifiClaims(ctx, "T001"));
+  const ok = call(ctx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1), wifiToken: token });
+  assert.equal(ok.ok, true, "all three checks pass");
+
+  const noWifiCtx = fresh({ config: CONFIG_ALL_ON });
+  const t2 = noWifiCtx.createEnrollmentToken("T001");
+  call(noWifiCtx, { action: "enrollFace", teacherId: "T001", token: t2, consent: true, descriptor: vec(0.1) });
+  const noWifi = call(noWifiCtx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1) });
+  assert.equal(noWifi.ok, false);
+  assert.equal(noWifi.code, "WIFI_TOKEN_REQUIRED");
+
+  const noFaceCtx = fresh({ config: CONFIG_ALL_ON });
+  const faceToken = mintWifiToken("test-wifi-secret", validWifiClaims(noFaceCtx, "T001"));
+  const noFace = call(noFaceCtx, { action: "mark", teacherId: "T001", type: "arrival", lat: 32.7, lng: 75.3, wifiToken: faceToken });
+  assert.equal(noFace.ok, false);
+  assert.match(noFace.error, /not registered/i);
+
+  const badGpsCtx = fresh({ config: CONFIG_ALL_ON });
+  const g = badGpsCtx.createEnrollmentToken("T001");
+  call(badGpsCtx, { action: "enrollFace", teacherId: "T001", token: g, consent: true, descriptor: vec(0.1) });
+  const gpsToken = mintWifiToken("test-wifi-secret", validWifiClaims(badGpsCtx, "T001"));
+  const badGps = call(badGpsCtx, { action: "mark", teacherId: "T001", type: "arrival", lat: 31.0, lng: 74.0, accuracy: 20, descriptor: vec(0.1), wifiToken: gpsToken });
+  assert.equal(badGps.ok, false);
+});
+
+test("face coverage reports active teachers lacking a usable template", () => {
+  const ctx = fresh();
+  const cov = ctx.getFaceEnrollmentCoverage();
+  assert.equal(cov.total, 2, "only active teachers are counted; T002 is inactive");
+  assert.deepEqual([...cov.missing].sort(), ["T001", "T003"]);
+  assert.equal(cov.ok, false);
+
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const after = ctx.getFaceEnrollmentCoverage();
+  assert.deepEqual([...after.missing], ["T003"]);
+  assert.equal(after.enrolled, 1);
+  assert.equal(after.ok, false);
+});
+
+test("global face enforcement is not satisfied by only one enrolled teacher", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  assert.equal(ctx.getFaceEnrollmentCoverage().ok, false, "T003 is active but not enrolled");
+  const res = call(ctx, { action: "mark", teacherId: "T003", type: "arrival", lat: 32.7, lng: 75.3, descriptor: vec(0.1) });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /not registered/i);
+});
+
+test("automatic leave never requires face or Wi-Fi proof", () => {
+  const ctx = fresh({ nowIso: "2026-10-21T16:00:00+05:30", config: CONFIG_ALL_ON });
+  ctx.autoMarkAbsentAsLeave();
+  const ids = ctx._sheets.Leaves.data.slice(1).map((r) => r[0]).sort();
+  assert.deepEqual(ids, ["T001", "T003"]);
+});
+
+
+test("testFaceMatch is disabled by default so the live endpoint is not a matching oracle", () => {
+  const ctx = fresh({ config: CONFIG_FACE_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const beforeA = ctx._sheets.Attendance.data.length;
+  const beforeL = ctx._sheets.Leaves.data.length;
+  const res = call(ctx, { action: "testFaceMatch", teacherId: "T001", descriptor: vec(0.1) });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /not enabled/i);
+  assert.equal(res.match, undefined, "no match result is revealed while disabled");
+  assert.equal(res.distance, undefined, "no distance is revealed while disabled");
+
+  const unknown = call(ctx, { action: "testFaceMatch", teacherId: "NOPE", descriptor: vec(0.1) });
+  assert.match(unknown.error, /not enabled/i, "disabled endpoint must not reveal whether a Teacher ID exists");
+
+  assert.equal(ctx._sheets.Attendance.data.length, beforeA);
+  assert.equal(ctx._sheets.Leaves.data.length, beforeL);
+});
+
+test("testFaceMatch returns MATCH for registered face and writes nothing", () => {
+  const ctx = fresh({ config: CONFIG_FACE_TEST_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const beforeA = ctx._sheets.Attendance.data.length;
+  const beforeL = ctx._sheets.Leaves.data.length;
+  const res = call(ctx, { action: "testFaceMatch", teacherId: "T001", descriptor: vec(0.1) });
+  assert.equal(res.ok, true);
+  assert.equal(res.action, "testFaceMatch");
+  assert.equal(res.result, "MATCH");
+  assert.equal(res.match, true);
+  assert.equal(res.attendanceWritten, false);
+  assert.equal(typeof res.distance, "number");
+  assert.equal(res.distance <= res.threshold, true);
+  assert.equal(ctx._sheets.Attendance.data.length, beforeA);
+  assert.equal(ctx._sheets.Leaves.data.length, beforeL);
+});
+
+test("testFaceMatch returns NO MATCH for different face and writes nothing", () => {
+  const ctx = fresh({ config: CONFIG_FACE_TEST_ON });
+  const token = ctx.createEnrollmentToken("T001");
+  call(ctx, { action: "enrollFace", teacherId: "T001", token, consent: true, descriptor: vec(0.1) });
+  const beforeA = ctx._sheets.Attendance.data.length;
+  const beforeL = ctx._sheets.Leaves.data.length;
+  const res = call(ctx, { action: "testFaceMatch", teacherId: "T001", descriptor: vec(1.1) });
+  assert.equal(res.ok, true);
+  assert.equal(res.result, "NO_MATCH");
+  assert.equal(res.match, false);
+  assert.equal(res.code, "FACE_MISMATCH");
+  assert.equal(res.attendanceWritten, false);
+  assert.equal(typeof res.distance, "number");
+  assert.equal(ctx._sheets.Attendance.data.length, beforeA);
+  assert.equal(ctx._sheets.Leaves.data.length, beforeL);
+});
+
+test("testFaceMatch enforces consent/template validation and writes nothing", () => {
+  const ctx = fresh({ config: CONFIG_FACE_TEST_ON });
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    FACES_HEADER,
+    ["T001", JSON.stringify(vec(0.1)), "2026-10-20 10:00:00", "1", ""]
+  ]);
+  const beforeA = ctx._sheets.Attendance.data.length;
+  const beforeL = ctx._sheets.Leaves.data.length;
+  const res = call(ctx, { action: "testFaceMatch", teacherId: "T001", descriptor: vec(0.1) });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "FACE_CONSENT_REQUIRED");
+  assert.equal(res.attendanceWritten, false);
+  assert.equal(ctx._sheets.Attendance.data.length, beforeA);
+  assert.equal(ctx._sheets.Leaves.data.length, beforeL);
 });
 
 // ---- Backend GPS evidence ---------------------------------------------------

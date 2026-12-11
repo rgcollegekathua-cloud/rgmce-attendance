@@ -34,9 +34,35 @@ Teacher attendance app for Rajiv Gandhi Memorial College of Education, Kathua (J
 5. Test locally (serve `docs/` on `localhost`) and then on a phone using a separate
    test spreadsheet/deployment. Never enlarge the production radius for remote testing.
 6. Enroll one teacher with a one-time token while `REQUIRE_FACE = no`.
-7. Enable `REQUIRE_FACE = yes` only after successful testing and administrator
-   approval. Keep `REQUIRE_WIFI = no` (Wi-Fi is deferred and will reject marks if on).
+7. Enable `REQUIRE_FACE = yes` only after every active teacher is enrolled and the
+   administrator approves (run `getFaceEnrollmentCoverage()` first). Keep
+   `REQUIRE_WIFI = no` until the Cloudflare Worker gateway is deployed and verified
+   end to end (see `DEPLOYMENT.md`; marks fail closed if enabled early).
 8. To delete a teacher's biometrics, delete their row in the private `Faces` sheet.
+
+## Wi-Fi gateway (implemented, not yet activated)
+
+Wi-Fi is proven by a Cloudflare Worker (`cloudflare/wifi-verify-worker.mjs`), not by
+anything the browser reports. The Worker reads the real public IP
+(`CF-Connecting-IP`), checks the configurable `ALLOWED_IPS` allowlist, and returns a
+short-lived, teacher-bound, single-use token signed with `WIFI_TOKEN_SECRET`. Apps
+Script verifies the token server-side, so a direct write request cannot bypass it
+when `REQUIRE_WIFI = yes`.
+
+- Set `CONFIG.WIFI_VERIFIER_URL` in `docs/app.js` to the deployed Worker:
+  `https://rgmce-attendance-gateway.ramsinghmhomad.workers.dev`.
+- Store the same `WIFI_TOKEN_SECRET` in the Worker (as a Secret) and in Apps Script
+  Script Properties. Never commit it.
+- Update `ALLOWED_IPS` whenever the college's public egress IP changes; it is not
+  assumed to be static.
+- Activation order: deploy the Worker and set its variables -> add the secret to
+  Apps Script -> set `WIFI_VERIFIER_URL` and deploy the site -> verify from campus
+  and from mobile data -> only then set `REQUIRE_WIFI = yes`.
+- Keep `REQUIRE_WIFI = no` until that end-to-end check passes; marks fail closed if
+  it is enabled early. Full steps: `DEPLOYMENT.md`.
+
+Automatic Leave is independent of these gates: `autoMarkAbsentAsLeave` keeps
+running from its existing trigger without any face or Wi-Fi evidence.
 
 ## Safety limits
 

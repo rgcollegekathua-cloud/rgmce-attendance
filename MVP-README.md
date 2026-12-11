@@ -91,8 +91,8 @@ Out against the stored template.
   copy the token (Apps Script's Run button does not accept arguments). Open
   `docs/enroll.html`, enter the Teacher ID, the one-time token and consent, then
   capture the face. Tokens expire after 15 minutes and cannot be reused.
-- **Capture:** the phone's front camera detects exactly one face, requires a blink
-  with both eyes over consecutive frames, then rechecks that exactly one face is
+- **Capture:** the phone's front camera detects exactly one face, waits until the
+  face is stable across consecutive frames, then rechecks that exactly one face is
   still visible before computing a 128-dimension face template. The camera stops
   immediately.
 - **Storage:** only the mathematical template is stored (in the private `Faces`
@@ -109,29 +109,46 @@ Out against the stored template.
   the administrator to revoke or replace the token.
 - **Server check:** the Apps Script backend compares the submitted template with
   the enrolled one (Euclidean distance ≤ `FACE_MATCH_THRESHOLD`, default 0.6).
+- **Local test, no writes:** the frontend exposes a **TEST FACE MATCH (NO WRITE)**
+  panel only on `localhost` with `?localTest=1`. It calls `testFaceMatch`, which
+  compares a capture with the stored template and writes no Attendance/Leaves rows.
+  That action stays disabled unless `ENABLE_FACE_TEST = yes`, which must only be set
+  on a separate test deployment — never on the production endpoint.
 
 ### Honest security limits of face verification
 
-- Detection is **not** recognition, and a blink/head-turn check is **not**
+- Detection is **not** recognition, and browser-side capture is **not**
   spoof-proof. A video replay or virtual camera can defeat it.
-- The liveness check runs on the phone and **cannot be verified by the server**.
+- The capture check runs on the phone and **cannot be verified by the server**.
 - The server only proves that a template close to the enrolled one was sent. A
   captured template can be replayed within its similarity range.
 - This feature is a **deterrent and an audit aid, not strong authentication**.
 
-## College Wi-Fi verification (deferred)
+## College Wi-Fi verification (gateway implemented, activation pending)
 
-Normal browsers cannot read the Wi-Fi SSID, and a GitHub Pages site cannot safely
-call a local HTTP endpoint (mixed content). Reliable "on college Wi-Fi" validation
-needs an on-campus verifier device with HTTPS and split-horizon DNS. That
-infrastructure is **not** part of this free-tier deployment, so it is deferred.
+Browsers cannot be trusted for SSID, local IP or MAC, so Wi-Fi is proven by a
+gateway instead. The browser calls a Cloudflare Worker
+(`cloudflare/wifi-verify-worker.mjs`); the Worker reads the real public IP from
+`CF-Connecting-IP`, checks it against a configurable allowlist, and mints a
+short-lived, teacher-bound, single-use token signed with a shared secret. Apps
+Script verifies that token server-side, so a direct call to the write endpoint
+cannot bypass the check.
 
-- `REQUIRE_WIFI` stays `no`. The server never reports Wi-Fi as verified.
-- If it is ever set to `yes`, attendance is **rejected with a clear message** until
-  a verifier is configured — it is never silently bypassed.
-- The frontend keeps an extension point (`CONFIG.WIFI_VERIFIER_URL` and
-  `verifyCollegeWifi()`), ready for a future LAN verifier and short-lived signed
-  token validated by the server.
+- The code is implemented and tested locally. It is **not activated** here.
+- `REQUIRE_WIFI` stays `no` until the Worker is deployed, `WIFI_TOKEN_SECRET` is
+  set in both the Worker and Apps Script Script Properties, the college's public
+  IP is on `ALLOWED_IPS`, and the campus/mobile end-to-end check succeeds.
+- Activation order: deploy the Worker -> set its variables/secret -> add the same
+  secret to Apps Script -> set `WIFI_VERIFIER_URL` and publish the site -> verify
+  from campus and mobile -> only then set `REQUIRE_WIFI = yes`.
+- Maintain `ALLOWED_IPS` whenever the college's public egress IP changes; it is not
+  assumed static. IPv4 CIDR is supported; IPv6 must be listed exactly.
+- If `REQUIRE_WIFI = yes` without that setup, marks fail closed with a clear
+  message; they are never silently bypassed.
+- Automatic Leave is unaffected: `autoMarkAbsentAsLeave` runs from its existing
+  trigger without any face or Wi-Fi evidence.
+- See "College Wi-Fi verification (Cloudflare Worker gateway)" in `DEPLOYMENT.md`
+  for the exact remaining manual steps.
 
 ## Security limits of this MVP (please read)
 
@@ -175,9 +192,10 @@ stored — no photographs. Delete a row to remove a teacher's biometric data.
 
 **Config sheet:** `Key | Value` with `COLLEGE_LAT`, `COLLEGE_LNG`, `RADIUS_M`,
 `MAX_ACCURACY_M`, `LATE_AFTER`, `REQUIRE_FACE`, `REQUIRE_WIFI`,
-`FACE_MATCH_THRESHOLD`, `WIFI_TOKEN_TTL_S`. Edit these values directly in the
-sheet — no code change needed. The confirmed campus coordinates are
-`32.40467558, 75.50894737`. Both `REQUIRE_FACE` and `REQUIRE_WIFI` default to `no`.
+`FACE_MATCH_THRESHOLD`, `ENABLE_FACE_TEST`, `WIFI_TOKEN_TTL_S`. Edit these values
+directly in the sheet — no code change needed. The confirmed campus coordinates are
+`32.40467558, 75.50894737`. `REQUIRE_FACE`, `REQUIRE_WIFI` and `ENABLE_FACE_TEST`
+all default to `no`.
 
 > **Radius/accuracy discrepancy:** the current configuration uses `RADIUS_M = 200`
 > and `MAX_ACCURACY_M = 250`, while an earlier project configuration used `100` and

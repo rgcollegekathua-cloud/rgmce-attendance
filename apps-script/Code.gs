@@ -43,10 +43,14 @@ var CONFIG_DEFAULTS = [
   // Verification flags. Both stay "no" until enrollment and testing are done.
   ["REQUIRE_FACE", "no"],
   ["REQUIRE_WIFI", "no"],
+  // The no-write face test (testFaceMatch) is a matching oracle. It stays off on
+  // the live endpoint and is enabled only on a separate test deployment.
+  ["ENABLE_FACE_TEST", "no"],
   // Euclidean distance between two 128-D face descriptors. face-api.js treats
   // <= 0.6 as the same person; lower is stricter.
   ["FACE_MATCH_THRESHOLD", 0.6],
-  // Reserved for a future on-campus Wi-Fi verifier. Unused while deferred.
+  // Maximum accepted lifetime of a Wi-Fi proof token minted by the gateway
+  // (Cloudflare Worker). The gateway's own TTL must not exceed this value.
   ["WIFI_TOKEN_TTL_S", 120]
 ];
 
@@ -82,6 +86,7 @@ function doPost(e) {
     if (payload.action === "mark") return jsonOut_(handleMark_(payload));
     if (payload.action === "leave") return jsonOut_(handleLeave_(payload));
     if (payload.action === "enrollFace") return jsonOut_(handleEnrollFace_(payload));
+    if (payload.action === "testFaceMatch") return jsonOut_(handleTestFaceMatch_(payload));
     return jsonOut_({ ok: false, error: "Unknown action." });
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
@@ -458,48 +463,197 @@ function verifyMarkEvidence_(teacherId, payload, cfg) {
   if (!gps.ok) return gps;
 
   if (isYes_(cfg.REQUIRE_FACE)) {
-    var stored = readFaceTemplate_(teacherId);
-    if (!stored) {
-      return { ok: false, code: "FACE_NOT_ENROLLED", error: "Your face is not registered yet. Please contact the administrator to enroll." };
-    }
-    if (stored.duplicate) {
-      return { ok: false, code: "FACE_TEMPLATE_DUPLICATE", error: "Multiple face records exist for this Teacher ID. Please contact the administrator to remove the duplicate before marking attendance." };
-    }
-    if (!isConsentValid_(stored.consentAt)) {
-      return { ok: false, code: "FACE_CONSENT_REQUIRED", error: "Face verification is not allowed because consent is missing or has been withdrawn. Please contact the administrator." };
-    }
-    if (String(stored.version) !== FACE_TEMPLATE_VERSION) {
-      return { ok: false, code: "FACE_TEMPLATE_UNSUPPORTED", error: "Your face template is an unsupported version. Please ask the administrator to re-enroll your face." };
-    }
-    if (stored.invalid) {
-      return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
-    }
-    var template = normalizeDescriptor_(stored.descriptor);
-    if (!template) {
-      return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
-    }
-    var threshold = faceMatchThreshold_(cfg);
-    if (threshold == null) {
-      return { ok: false, code: "FACE_CONFIG_INVALID", error: "Face verification is not configured correctly on the server. Please contact the administrator." };
-    }
-    if (payload.descriptor == null || payload.descriptor === "") {
-      return { ok: false, code: "FACE_REQUIRED", error: "Face verification is required. Please try again." };
-    }
-    var probe = normalizeDescriptor_(payload.descriptor);
-    if (!probe) {
-      return { ok: false, code: "INVALID_DESCRIPTOR", error: "The face data received was invalid. Please try the face check again." };
-    }
-    var distance = euclideanDistance_(template, probe);
-    if (distance == null || distance > threshold) {
-      return { ok: false, code: "FACE_MISMATCH", error: "Face verification failed. Please try again." };
-    }
+    var face = verifyFaceEvidence_(teacherId, payload, cfg);
+    if (!face.ok) return face;
   }
   if (isYes_(cfg.REQUIRE_WIFI)) {
-    // Wi-Fi verification is deliberately deferred until an on-campus verifier
-    // exists. Never pretend it passed.
-    return { ok: false, code: "WIFI_NOT_CONFIGURED", error: "Wi-Fi verification is not available yet. Please contact the administrator." };
+    var wifi = verifyWifiEvidence_(teacherId, payload, cfg);
+    if (!wifi.ok) return wifi;
   }
   return { ok: true };
+}
+
+// Genuine server-side Wi-Fi verification.
+//
+// The browser never proves its own SSID/IP/MAC. Instead it fetches a token from
+// the gateway (a Cloudflare Worker) which reads the real TCP source IP from
+// CF-Connecting-IP and only mints a token when that public IP is on the
+// configurable allowlist. The token is HMAC-signed with a secret that never
+// reaches the browser, bound to the teacher ID, time-limited, and single-use.
+// A caller that hits this Apps Script write endpoint directly cannot mint a
+// valid token, so the check cannot be bypassed.
+//
+// Fails closed: a missing server secret rejects every mark while REQUIRE_WIFI
+// is on, rather than silently allowing it.
+function verifyWifiEvidence_(teacherId, payload, cfg) {
+  var secret = "";
+  try {
+    var props = PropertiesService.getScriptProperties();
+    secret = props.getProperty("WIFI_TOKEN_SECRET") || "";
+  } catch (e) {
+    secret = "";
+  }
+  if (!secret) {
+    return { ok: false, code: "WIFI_NOT_CONFIGURED", error: "College Wi-Fi verification is not configured on the server. Please contact the administrator." };
+  }
+  var token = payload ? payload.wifiToken : null;
+  if (token == null || typeof token !== "string" || token === "") {
+    return { ok: false, code: "WIFI_TOKEN_REQUIRED", error: "Please connect to the college Wi-Fi and verify it before marking attendance." };
+  }
+  var parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return wifiTokenInvalid_();
+
+  var expected = hmacSha256B64Url_(parts[0], secret);
+  if (!constantTimeEqual_(expected, parts[1])) return wifiTokenInvalid_();
+
+  var claims = null;
+  try {
+    var bytes = b64UrlDecodeToBytes_(parts[0]);
+    claims = JSON.parse(Utilities.newBlob(bytes).getDataAsString());
+  } catch (e2) {
+    return wifiTokenInvalid_();
+  }
+  if (!claims || claims.v !== 1 || !claims.nonce) return wifiTokenInvalid_();
+  if (normalizeId_(claims.tid) !== normalizeId_(teacherId)) {
+    return { ok: false, code: "WIFI_TOKEN_WRONG_TEACHER", error: "The Wi-Fi verification does not match this Teacher ID. Please verify the college Wi-Fi again." };
+  }
+
+  var nowSec = Math.floor(new Date().getTime() / 1000);
+  if (typeof claims.iat !== "number" || typeof claims.exp !== "number") return wifiTokenInvalid_();
+  if (claims.exp < nowSec) {
+    return { ok: false, code: "WIFI_TOKEN_EXPIRED", error: "Wi-Fi verification expired. Please verify the college Wi-Fi again." };
+  }
+  if (claims.iat - nowSec > 300) return wifiTokenInvalid_();
+
+  var maxTtl = wifiTokenMaxTtl_(cfg);
+  if (claims.exp - claims.iat > maxTtl + 30) return wifiTokenInvalid_();
+
+  var ttl = Math.max(1, Math.min(claims.exp - nowSec, 900));
+  var cache = CacheService.getScriptCache();
+  var nonceKey = "WIFI_NONCE_" + claims.nonce;
+  if (cache.get(nonceKey)) {
+    return { ok: false, code: "WIFI_TOKEN_REPLAYED", error: "This Wi-Fi verification was already used. Please verify the college Wi-Fi again." };
+  }
+  cache.put(nonceKey, "1", ttl);
+  return { ok: true, ip: claims.ip || null };
+}
+
+function wifiTokenInvalid_() {
+  return { ok: false, code: "WIFI_TOKEN_INVALID", error: "The Wi-Fi verification token is invalid. Please verify the college Wi-Fi again." };
+}
+
+function wifiTokenMaxTtl_(cfg) {
+  var raw = cfg ? cfg.WIFI_TOKEN_TTL_S : null;
+  var n = Number(raw);
+  if (raw == null || raw === "" || !isFinite(n) || n <= 0) return 120;
+  return Math.min(Math.max(n, 30), 900);
+}
+
+function hmacSha256B64Url_(message, secret) {
+  var sig = Utilities.computeHmacSha256Signature(String(message), String(secret));
+  return b64UrlEncodeBytes_(sig);
+}
+
+function b64UrlEncodeBytes_(bytes) {
+  return Utilities.base64Encode(bytes)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function b64UrlDecodeToBytes_(value) {
+  var s = String(value).replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4 !== 0) s += "=";
+  return Utilities.base64Decode(s);
+}
+
+function constantTimeEqual_(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// Reports which active teachers do not yet have a usable face template. Run
+// from the Apps Script editor before activating global face enforcement
+// (REQUIRE_FACE=yes). This function never changes Config or any sheet.
+function getFaceEnrollmentCoverage() {
+  var sheet = teachersSheet_();
+  if (!sheet) return { ok: false, total: 0, enrolled: 0, missing: [], invalid: [] };
+  var last = sheet.getLastRow();
+  if (last < 2) return { ok: false, total: 0, enrolled: 0, missing: [], invalid: [] };
+  var rows = sheet.getRange(2, 1, last - 1, HEADERS_TEACHERS.length).getValues();
+  var total = 0;
+  var missing = [];
+  var invalid = [];
+  for (var i = 0; i < rows.length; i++) {
+    if (!isActive_(rows[i][2])) continue;
+    var id = normalizeId_(rows[i][0]);
+    if (!id) continue;
+    total++;
+    var stored = readFaceTemplate_(id);
+    if (!stored) {
+      missing.push(id);
+      continue;
+    }
+    var usable = !stored.duplicate && !stored.invalid &&
+      isConsentValid_(stored.consentAt) &&
+      String(stored.version) === FACE_TEMPLATE_VERSION &&
+      !!normalizeDescriptor_(stored.descriptor);
+    if (!usable) invalid.push(id);
+  }
+  return {
+    ok: total > 0 && missing.length === 0 && invalid.length === 0,
+    total: total,
+    enrolled: total - missing.length - invalid.length,
+    missing: missing,
+    invalid: invalid
+  };
+}
+
+// Face-only evidence check used by normal attendance and by the local test action.
+// It performs the same consent, template validation and Euclidean distance matching
+// as normal attendance. It never writes Attendance or Leaves records.
+function verifyFaceEvidence_(teacherId, payload, cfg) {
+  var stored = readFaceTemplate_(teacherId);
+  if (!stored) {
+    return { ok: false, code: "FACE_NOT_ENROLLED", error: "Your face is not registered yet. Please contact the administrator to enroll." };
+  }
+  if (stored.duplicate) {
+    return { ok: false, code: "FACE_TEMPLATE_DUPLICATE", error: "Multiple face records exist for this Teacher ID. Please contact the administrator to remove the duplicate before marking attendance." };
+  }
+  if (!isConsentValid_(stored.consentAt)) {
+    return { ok: false, code: "FACE_CONSENT_REQUIRED", error: "Face verification is not allowed because consent is missing or has been withdrawn. Please contact the administrator." };
+  }
+  if (String(stored.version) !== FACE_TEMPLATE_VERSION) {
+    return { ok: false, code: "FACE_TEMPLATE_UNSUPPORTED", error: "Your face template is an unsupported version. Please ask the administrator to re-enroll your face." };
+  }
+  if (stored.invalid) {
+    return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
+  }
+  var template = normalizeDescriptor_(stored.descriptor);
+  if (!template) {
+    return { ok: false, code: "FACE_TEMPLATE_INVALID", error: "Your stored face template is invalid. Please ask the administrator to re-enroll your face." };
+  }
+  var threshold = faceMatchThreshold_(cfg);
+  if (threshold == null) {
+    return { ok: false, code: "FACE_CONFIG_INVALID", error: "Face verification is not configured correctly on the server. Please contact the administrator." };
+  }
+  if (payload.descriptor == null || payload.descriptor === "") {
+    return { ok: false, code: "FACE_REQUIRED", error: "Face verification is required. Please try again." };
+  }
+  var probe = normalizeDescriptor_(payload.descriptor);
+  if (!probe) {
+    return { ok: false, code: "INVALID_DESCRIPTOR", error: "The face data received was invalid. Please try the face check again." };
+  }
+  var distance = euclideanDistance_(template, probe);
+  if (distance == null || distance > threshold) {
+    return { ok: false, code: "FACE_MISMATCH", error: "Face verification failed. Please try again.", distance: distance, threshold: threshold, match: false };
+  }
+  return { ok: true, distance: distance, threshold: threshold, match: true };
 }
 
 function enrollmentTokenKey_(token) {
@@ -604,6 +758,63 @@ function enrollmentSavedResponse_(teacherId, registeredAt, retirement, extra) {
     res.warning = "The face template was saved, but the enrollment token could not be retired. Please ask the administrator to revoke or replace it.";
   }
   return res;
+}
+
+// Local-test-only endpoint: verifies a captured face descriptor against the
+// registered template using the same checks as normal attendance, but never
+// writes Attendance or Leaves records. Disabled unless ENABLE_FACE_TEST is "yes"
+// so the live attendance endpoint never exposes a face-matching oracle. Enable it
+// only on a separately deployed test backend copy.
+function handleTestFaceMatch_(payload) {
+  var cfg = readConfig_();
+  if (!isYes_(cfg.ENABLE_FACE_TEST)) {
+    // Refuse before any teacher lookup so the disabled endpoint leaks nothing.
+    return { ok: false, error: "Face testing is not enabled on this server." };
+  }
+
+  var teacherId = normalizeId_(payload.teacherId);
+  if (!teacherId) return { ok: false, error: "Please provide the Teacher ID." };
+
+  var teacher = findTeacher_(teacherId);
+  if (!teacher) return { ok: false, error: "Teacher ID not found." };
+  if (!teacher.active) return { ok: false, error: "This Teacher ID is inactive." };
+
+  var face = verifyFaceEvidence_(teacherId, payload, cfg);
+  var threshold = faceMatchThreshold_(cfg);
+  var base = {
+    ok: true,
+    action: "testFaceMatch",
+    teacherId: teacher.teacherId,
+    name: teacher.name,
+    threshold: face.threshold != null ? face.threshold : threshold,
+    distance: face.distance == null ? null : face.distance,
+    match: face.match === true,
+    attendanceWritten: false
+  };
+
+  if (face.ok === true) {
+    base.result = "MATCH";
+    base.message = "MATCH: face matches the registered template.";
+    return base;
+  }
+  if (face.code === "FACE_MISMATCH") {
+    base.result = "NO_MATCH";
+    base.code = face.code;
+    base.message = "NO MATCH: face does not match the registered template.";
+    return base;
+  }
+  return {
+    ok: false,
+    action: "testFaceMatch",
+    teacherId: teacher.teacherId,
+    name: teacher.name,
+    threshold: face.threshold != null ? face.threshold : threshold,
+    distance: face.distance == null ? null : face.distance,
+    match: false,
+    attendanceWritten: false,
+    code: face.code,
+    error: face.error || "Face test failed."
+  };
 }
 
 function handleEnrollFace_(payload) {
