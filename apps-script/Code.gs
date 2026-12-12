@@ -1331,3 +1331,13 @@ function autoMarkAbsentAsLeave() {
     try { lock.releaseLock(); } catch (ignore) {}
   }
 }
+
+function checkFaceCoverage() {
+  var result = getFaceEnrollmentCoverage();
+  Logger.log(JSON.stringify(result, null, 2));
+}
+
+function runEnrollmentToken() {
+  var token = createEnrollmentToken("T007");
+  Logger.log("Token: " + token);
+}
