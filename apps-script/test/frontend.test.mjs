@@ -409,9 +409,11 @@ test("marking refreshes the cached server face configuration", async () => {
   assert.match(code, /loadServerConfig\(true\)/, "markAttendance must force a refresh");
 });
 
-test("attendance capture rechecks exactly one face before using the descriptor", () => {
+test("attendance capture clicks a still frame and rechecks exactly one face", () => {
   assert.ok(!/detectSingleFace\(video/.test(code), "the final capture must not use detectSingleFace");
-  assert.match(code, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
+  assert.match(code, /function snapshot\(\)/);
+  assert.match(code, /var frame = snapshot\(\)/);
+  assert.match(code, /detectAllFaces\(frame, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
   assert.match(code, /singles\.length\s*>\s*1/);
 });
 
@@ -477,7 +479,9 @@ test("stable capture reset clears progress", () => {
 test("enrollment uses stable single-face capture with clear status messages", () => {
   const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
   assert.ok(!/detectSingleFace\(/.test(html), "enrollment must not use detectSingleFace");
-  assert.match(html, /detectAllFaces\(video, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
+  assert.match(html, /function snapshot\(\)/);
+  assert.match(html, /var frame = snapshot\(\)/);
+  assert.match(html, /detectAllFaces\(frame, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
   assert.match(html, /singles\.length\s*>\s*1/);
   assert.match(html, /createStableFaceCapture\(\)/);
   assert.match(html, /Detecting face\.\.\. hold still/);

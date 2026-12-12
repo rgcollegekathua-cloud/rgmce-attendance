@@ -465,80 +465,121 @@ function createStableFaceCapture() {
   };
 }
 
-  function captureFaceDescriptor(video, session) {
-    return new Promise(function (resolve, reject) {
-      var start = Date.now();
-      var stability = createStableFaceCapture();
-      var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+function captureFaceDescriptor(video, session) {
+  return new Promise(function (resolve, reject) {
+    var start = Date.now();
+    var stability = createStableFaceCapture();
+    var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+    var settled = false;
+    var watchdog = null;
 
-      function stop(err, descriptor) {
-        if (session.done) return;
-        session.done = true;
-        if (err) reject(err); else resolve(descriptor);
+    function stop(err, descriptor) {
+      if (settled) return;
+      settled = true;
+      if (watchdog) clearTimeout(watchdog);
+      if (err) reject(err); else resolve(descriptor);
+    }
+
+    // A watchdog guarantees the overlay can never stay stuck on
+    // "Capturing face..." if an inference call never settles.
+    watchdog = setTimeout(function () {
+      stop(new Error("Face capture timed out. Please try again in a brighter place."));
+    }, 25000);
+
+    // Take a still picture of the current video frame. The face is read from
+    // this picture (the "click"), not from the moving live stream, so the
+    // descriptor reflects exactly the frame the teacher held still for.
+    function snapshot() {
+      var canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+      return canvas;
+    }
+
+    function tick() {
+      if (settled) return;
+      if (session.done) {
+        stop(new Error("Face verification cancelled."));
+        return;
       }
-
-      function tick() {
-        if (session.done) return;
-        if (Date.now() - start > 20000) {
-          stop(new Error("Face verification timed out. Please try again."));
-          return;
-        }
-        if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
-          faceStatus("Starting camera...");
-          setTimeout(tick, 150);
-          return;
-        }
-        faceapi.detectAllFaces(video, options).withFaceLandmarks()
-          .then(function (results) {
-            if (!results || results.length === 0) {
-              faceStatus("No face detected. Move closer and face the camera.");
-              stability.reset();
-              setTimeout(tick, 150);
-              return;
-            }
-            if (results.length > 1) {
-              faceStatus("Multiple faces detected. Only you should be visible.");
-              stability.reset();
-              setTimeout(tick, 150);
-              return;
-            }
-            var stable = stability.observe(1);
-            if (!stable.ready) {
-              faceStatus("Detecting face... hold still (" + stable.stableCount + "/" + stable.required + ")");
-              setTimeout(tick, 150);
-              return;
-            }
-            faceStatus("Capturing face...");
-            // Re-check that exactly one face is still visible before capturing.
-            faceapi.detectAllFaces(video, options).withFaceLandmarks().withFaceDescriptors()
-              .then(function (singles) {
-                if (!singles || singles.length === 0) {
-                  faceStatus("Face lost. Hold still.");
-                  stability.reset();
-                  setTimeout(tick, 150);
-                  return;
-                }
-                if (singles.length > 1) {
-                  faceStatus("Multiple faces detected. Only you should be visible.");
-                  stability.reset();
-                  setTimeout(tick, 150);
-                  return;
-                }
-                stop(null, Array.prototype.slice.call(singles[0].descriptor));
-              })
-              .catch(function () { setTimeout(tick, 150); });
-          })
-          .catch(function (err) {
-            var msg = (err && (err.message || err.toString())) || String(err);
-            console.error("Face detect error:", err);
-            faceStatus("Model error: " + msg);
+      if (Date.now() - start > 20000) {
+        stop(new Error("Face verification timed out. Please try again."));
+        return;
+      }
+      if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+        faceStatus("Starting camera...");
+        setTimeout(tick, 150);
+        return;
+      }
+      faceapi.detectAllFaces(video, options).withFaceLandmarks()
+        .then(function (results) {
+          if (settled) return;
+          if (!results || results.length === 0) {
+            faceStatus("No face detected. Move closer and face the camera.");
             stability.reset();
-            setTimeout(tick, 800);
-          });
-      }
-      tick();
-    });
-  }
+            setTimeout(tick, 150);
+            return;
+          }
+          if (results.length > 1) {
+            faceStatus("Multiple faces detected. Only you should be visible.");
+            stability.reset();
+            setTimeout(tick, 150);
+            return;
+          }
+          var stable = stability.observe(1);
+          if (!stable.ready) {
+            faceStatus("Detecting face... hold still (" + stable.stableCount + "/" + stable.required + ")");
+            setTimeout(tick, 150);
+            return;
+          }
+          faceStatus("Capturing face...");
+          // Click the picture, then read exactly one face from that still image.
+          var frame = snapshot();
+          faceapi.detectAllFaces(frame, options).withFaceLandmarks().withFaceDescriptors()
+            .then(function (singles) {
+              if (settled) return;
+              if (!singles || singles.length === 0) {
+                faceStatus("Face lost. Hold still.");
+                stability.reset();
+                setTimeout(tick, 150);
+                return;
+              }
+              if (singles.length > 1) {
+                faceStatus("Multiple faces detected. Only you should be visible.");
+                stability.reset();
+                setTimeout(tick, 150);
+                return;
+              }
+              if (!singles[0].descriptor) {
+                faceStatus("Could not read your face. Hold still and improve lighting.");
+                stability.reset();
+                setTimeout(tick, 200);
+                return;
+              }
+              stop(null, Array.prototype.slice.call(singles[0].descriptor));
+            })
+            .catch(function (err) {
+              if (settled) return;
+              var msg = (err && (err.message || err.toString())) || String(err);
+              console.error("Face capture error:", err);
+              faceStatus("Could not capture your face (" + msg + "). Hold still and retry.");
+              stability.reset();
+              setTimeout(tick, 400);
+            });
+        })
+        .catch(function (err) {
+          if (settled) return;
+          var msg = (err && (err.message || err.toString())) || String(err);
+          console.error("Face detect error:", err);
+          faceStatus("Model error: " + msg);
+          stability.reset();
+          setTimeout(tick, 800);
+        });
+    }
+    tick();
+  });
+}
 
 function openFaceCamera() {
   return new Promise(function (resolve, reject) {
