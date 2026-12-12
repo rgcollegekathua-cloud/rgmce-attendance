@@ -94,9 +94,9 @@ Out against the stored template.
   minutes and cannot be reused. The Apps Script helper
   `createEnrollmentToken('T001')` remains available as a fallback.
 - **Capture:** the phone's front camera detects exactly one face, waits until the
-  face is stable across consecutive frames, then rechecks that exactly one face is
-  still visible before computing a 128-dimension face template. The camera stops
-  immediately.
+  face is stable across consecutive frames for a ~1.5 second hold (resetting if it
+  moves or changes size), then rechecks that exactly one face is still visible
+  before computing a 128-dimension face template. The camera stops immediately.
 - **Storage:** only the mathematical template is stored (in the private `Faces`
   sheet), never a photograph or video.
 - **Server validation:** the descriptor must be exactly 128 finite numbers in a

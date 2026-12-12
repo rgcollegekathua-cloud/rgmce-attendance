@@ -465,6 +465,23 @@ function createStableFaceCapture() {
   };
 }
 
+// Rejects a capture when the detected face moved or changed size noticeably.
+function isFaceBoxStable_(a, b) {
+  if (!a || !b) return true;
+  var aw = Math.max(1, a.width);
+  var ah = Math.max(1, a.height);
+  var maxDim = Math.max(aw, ah);
+  var ax = a.x + a.width / 2;
+  var ay = a.y + a.height / 2;
+  var bx = b.x + b.width / 2;
+  var by = b.y + b.height / 2;
+  if (Math.abs(bx - ax) > maxDim * 0.10) return false;
+  if (Math.abs(by - ay) > maxDim * 0.10) return false;
+  if (Math.abs(b.width - a.width) / aw > 0.20) return false;
+  if (Math.abs(b.height - a.height) / ah > 0.20) return false;
+  return true;
+}
+
 function captureFaceDescriptor(video, session) {
   return new Promise(function (resolve, reject) {
     var start = Date.now();
@@ -472,6 +489,12 @@ function captureFaceDescriptor(video, session) {
     var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
     var settled = false;
     var watchdog = null;
+    // After a face has been seen in consecutive frames, keep it steady for a
+    // short hold before clicking the still. This stops a brief pass-by from
+    // being enrolled or matched.
+    var HOLD_STILL_MS = 1500;
+    var holdStart = 0;
+    var lastBox = null;
 
     function stop(err, descriptor) {
       if (settled) return;
@@ -518,18 +541,41 @@ function captureFaceDescriptor(video, session) {
           if (!results || results.length === 0) {
             faceStatus("No face detected. Move closer and face the camera.");
             stability.reset();
+            holdStart = 0;
+            lastBox = null;
             setTimeout(tick, 150);
             return;
           }
           if (results.length > 1) {
             faceStatus("Multiple faces detected. Only you should be visible.");
             stability.reset();
+            holdStart = 0;
+            lastBox = null;
             setTimeout(tick, 150);
             return;
           }
           var stable = stability.observe(1);
+          var box = results[0].detection && results[0].detection.box ? results[0].detection.box : null;
           if (!stable.ready) {
+            holdStart = 0;
+            lastBox = box;
             faceStatus("Detecting face... hold still (" + stable.stableCount + "/" + stable.required + ")");
+            setTimeout(tick, 150);
+            return;
+          }
+          if (box && lastBox && !isFaceBoxStable_(lastBox, box)) {
+            stability.reset();
+            holdStart = 0;
+            lastBox = box;
+            faceStatus("Face moved. Hold still and look at the camera.");
+            setTimeout(tick, 150);
+            return;
+          }
+          lastBox = box;
+          if (!holdStart) holdStart = Date.now();
+          var holdRemaining = HOLD_STILL_MS - (Date.now() - holdStart);
+          if (holdRemaining > 0) {
+            faceStatus("Hold still... " + Math.ceil(holdRemaining / 1000) + "s");
             setTimeout(tick, 150);
             return;
           }
@@ -542,18 +588,24 @@ function captureFaceDescriptor(video, session) {
               if (!singles || singles.length === 0) {
                 faceStatus("Face lost. Hold still.");
                 stability.reset();
+                holdStart = 0;
+                lastBox = null;
                 setTimeout(tick, 150);
                 return;
               }
               if (singles.length > 1) {
                 faceStatus("Multiple faces detected. Only you should be visible.");
                 stability.reset();
+                holdStart = 0;
+                lastBox = null;
                 setTimeout(tick, 150);
                 return;
               }
               if (!singles[0].descriptor) {
                 faceStatus("Could not read your face. Hold still and improve lighting.");
                 stability.reset();
+                holdStart = 0;
+                lastBox = null;
                 setTimeout(tick, 200);
                 return;
               }
@@ -565,6 +617,8 @@ function captureFaceDescriptor(video, session) {
               console.error("Face capture error:", err);
               faceStatus("Could not capture your face (" + msg + "). Hold still and retry.");
               stability.reset();
+              holdStart = 0;
+              lastBox = null;
               setTimeout(tick, 400);
             });
         })
@@ -574,6 +628,8 @@ function captureFaceDescriptor(video, session) {
           console.error("Face detect error:", err);
           faceStatus("Model error: " + msg);
           stability.reset();
+          holdStart = 0;
+          lastBox = null;
           setTimeout(tick, 800);
         });
     }

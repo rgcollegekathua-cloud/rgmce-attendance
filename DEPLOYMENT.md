@@ -276,8 +276,9 @@ sheet after a backup).
 
 - The browser capture is **not spoof-proof**; a video replay or virtual camera can
   defeat it. The capture requires one face to remain stable across consecutive
-  frames and rechecks that exactly one face is still visible before using the
-  descriptor, which reduces accidental captures but does not stop a determined replay.
+  frames for a ~1.5 second hold, resets if the face moves or changes size, and
+  rechecks that exactly one face is still visible before using the descriptor.
+  This reduces accidental captures but does not stop a determined replay.
 - The server only compares a submitted vector with the enrolled template. A direct
   API caller can submit a fabricated descriptor, so this is **a deterrent and an
   audit aid, not strong biometric authentication**.

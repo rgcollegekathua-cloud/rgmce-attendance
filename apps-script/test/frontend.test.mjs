@@ -476,6 +476,34 @@ test("stable capture reset clears progress", () => {
   assert.equal(s.observe(1).stableCount, 1);
 });
 
+function loadFaceBoxStable() {
+  const start = code.indexOf("function isFaceBoxStable_");
+  const end = code.indexOf("function captureFaceDescriptor", start);
+  assert.ok(start > -1 && end > start, "isFaceBoxStable_ must exist in app.js");
+  const src = code.slice(start, end);
+  const ctx = { Math };
+  vm.createContext(ctx);
+  vm.runInContext(src + "\nthis.isFaceBoxStable_ = isFaceBoxStable_;", ctx);
+  return ctx.isFaceBoxStable_;
+}
+
+test("face hold rejects movement and size changes", () => {
+  const isFaceBoxStable_ = loadFaceBoxStable();
+  const box = { x: 100, y: 100, width: 200, height: 200 };
+  assert.equal(isFaceBoxStable_(box, { ...box }), true);
+  assert.equal(isFaceBoxStable_(box, { x: 115, y: 100, width: 200, height: 200 }), true);
+  assert.equal(isFaceBoxStable_(box, { x: 130, y: 100, width: 200, height: 200 }), false);
+  assert.equal(isFaceBoxStable_(box, { x: 100, y: 100, width: 260, height: 200 }), false);
+  assert.equal(isFaceBoxStable_(box, { x: 100, y: 100, width: 200, height: 260 }), false);
+});
+
+test("face capture waits for a steady hold before clicking the still", () => {
+  assert.match(code, /HOLD_STILL_MS\s*=\s*1500/);
+  assert.match(code, /isFaceBoxStable_\(lastBox, box\)/);
+  assert.match(code, /Face moved\. Hold still and look at the camera\./);
+  assert.match(code, /Hold still\.\.\. /);
+});
+
 test("enrollment uses stable single-face capture with clear status messages", () => {
   const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
   assert.ok(!/detectSingleFace\(/.test(html), "enrollment must not use detectSingleFace");
@@ -484,6 +512,10 @@ test("enrollment uses stable single-face capture with clear status messages", ()
   assert.match(html, /detectAllFaces\(frame, options\)\s*\.withFaceLandmarks\(\)\s*\.withFaceDescriptors\(\)/);
   assert.match(html, /singles\.length\s*>\s*1/);
   assert.match(html, /createStableFaceCapture\(\)/);
+  assert.match(html, /HOLD_STILL_MS\s*=\s*1500/);
+  assert.match(html, /isFaceBoxStable_\(lastBox, box\)/);
+  assert.match(html, /Face moved\. Hold still and look at the camera\./);
+  assert.match(html, /Hold still\.\.\. /);
   assert.match(html, /Detecting face\.\.\. hold still/);
   assert.match(html, /Capturing face\.\.\./);
   assert.match(html, /No face detected\. Move closer\./);
@@ -499,6 +531,10 @@ test("enrollment uses stable single-face capture with clear status messages", ()
 
 test("attendance verification uses stable single-face capture and keeps face match flow", () => {
   assert.match(code, /createStableFaceCapture\(\)/);
+  assert.match(code, /HOLD_STILL_MS\s*=\s*1500/);
+  assert.match(code, /isFaceBoxStable_\(lastBox, box\)/);
+  assert.match(code, /Face moved\. Hold still and look at the camera\./);
+  assert.match(code, /Hold still\.\.\. /);
   assert.match(code, /Detecting face\.\.\. hold still/);
   assert.match(code, /Capturing face\.\.\./);
   assert.match(code, /No face detected\. Move closer and face the camera\./);
@@ -517,6 +553,10 @@ test("admin enrollment page creates a face-checked, teacher-bound token link", (
   assert.match(html, /targetTeacherId:\s*targetId/);
   assert.match(html, /descriptor:\s*descriptor/);
   assert.match(html, /ADMIN_TEACHER_IDS/);
+  assert.match(html, /HOLD_STILL_MS\s*=\s*1500/);
+  assert.match(html, /isFaceBoxStable_\(lastBox, box\)/);
+  assert.match(html, /Face moved\. Hold still and look at the camera\./);
+  assert.match(html, /Hold still\.\.\. /);
   assert.match(html, /link\.hash\s*=/);
   assert.ok(!/token\s*=\s*prompt\(/i.test(html), "the token must be generated server-side");
 });
