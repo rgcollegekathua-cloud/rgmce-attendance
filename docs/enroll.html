@@ -60,6 +60,7 @@
       photograph. Processing happens on this device. This is a deterrent, not spoof-proof
       biometric authentication.
     </p>
+    <p class="small"><a href="admin-enroll.html">Administrator: create an enrollment token</a></p>
   </footer>
 
   <script>
@@ -225,6 +226,19 @@
         tick();
       });
     }
+
+    function prefillFromLink() {
+      try {
+        var raw = window.location.hash ? window.location.hash.slice(1) : "";
+        if (!raw) raw = window.location.search ? window.location.search.slice(1) : "";
+        var params = new URLSearchParams(raw);
+        var teacher = params.get("teacher");
+        var token = params.get("token");
+        if (teacher) $("teacher-id").value = String(teacher).trim().toUpperCase();
+        if (token) $("enroll-token").value = String(token).trim().toUpperCase();
+      } catch (e) { /* ignore malformed links */ }
+    }
+    prefillFromLink();
 
     $("enroll-form").addEventListener("submit", function (ev) {
       ev.preventDefault();

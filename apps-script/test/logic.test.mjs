@@ -1525,6 +1525,152 @@ test("config endpoint reports threshold validity", () => {
   assert.equal(bad.faceConfigValid, false);
 });
 
+// ---- Admin-created enrollment tokens ---------------------------------------
+
+const CONFIG_ADMIN_ON = CONFIG_SHEET.concat([["ADMIN_TEACHER_IDS", "T001"]]);
+
+function seedAdminFace(ctx, teacherId = "T001", value = 0.1, consent = "2026-10-20 10:00:00") {
+  ctx._sheets.Faces = new MockSheet("Faces", [
+    FACES_HEADER,
+    [teacherId, JSON.stringify(vec(value)), "2026-10-20 10:00:00", "1", consent]
+  ]);
+}
+
+test("admin face creates a token bound to the target teacher", () => {
+  const ctx = fresh({ config: CONFIG_ADMIN_ON });
+  seedAdminFace(ctx);
+  const res = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T003",
+    descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.adminTeacherId, "T001");
+  assert.equal(res.teacherId, "T003");
+  assert.ok(res.token);
+  assert.equal(res.expiresInSeconds, 900);
+
+  const wrongTeacher = call(ctx, {
+    action: "enrollFace", teacherId: "T001", token: res.token, consent: true, descriptor: vec(0.1)
+  });
+  assert.equal(wrongTeacher.ok, false, "token must stay bound to the target teacher");
+
+  const enrolled = call(ctx, {
+    action: "enrollFace", teacherId: "T003", token: res.token, consent: true, descriptor: vec(0.2)
+  });
+  assert.equal(enrolled.ok, true);
+  assert.equal(ctx._sheets.Faces.data.some((r) => r[0] === "T003"), true);
+});
+
+test("admin token creation rejects a teacher who is not an admin", () => {
+  const ctx = fresh({ config: CONFIG_ADMIN_ON });
+  seedAdminFace(ctx);
+  const res = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T003",
+    targetTeacherId: "T001",
+    descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "ADMIN_AUTH_FAILED");
+  assert.match(res.error, /admin verification failed/i);
+});
+
+test("admin token creation requires a matching admin face", () => {
+  const ctx = fresh({ config: CONFIG_ADMIN_ON });
+  seedAdminFace(ctx);
+  const res = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T003",
+    descriptor: vec(1.1)
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "ADMIN_AUTH_FAILED");
+});
+
+test("admin token creation requires an enrolled, consented admin face", () => {
+  const noFace = fresh({ config: CONFIG_ADMIN_ON });
+  const missing = call(noFace, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T003",
+    descriptor: vec(0.1)
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, "ADMIN_AUTH_FAILED");
+
+  const noConsent = fresh({ config: CONFIG_ADMIN_ON });
+  seedAdminFace(noConsent, "T001", 0.1, "withdrawn");
+  const withdrawn = call(noConsent, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T003",
+    descriptor: vec(0.1)
+  });
+  assert.equal(withdrawn.ok, false);
+  assert.equal(withdrawn.code, "ADMIN_AUTH_FAILED");
+});
+
+test("admin token creation is disabled until ADMIN_TEACHER_IDS is configured", () => {
+  const ctx = fresh();
+  seedAdminFace(ctx);
+  const res = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T003",
+    descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "ADMIN_ENROLL_NOT_CONFIGURED");
+  assert.match(res.error, /ADMIN_TEACHER_IDS/i);
+});
+
+test("admin token creation accepts a comma separated admin list", () => {
+  const ctx = fresh({ config: CONFIG_SHEET.concat([["ADMIN_TEACHER_IDS", "T001, T003"]]) });
+  seedAdminFace(ctx, "T003", 0.1);
+  const res = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T003",
+    targetTeacherId: "T001",
+    descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.teacherId, "T001");
+});
+
+test("admin token creation resolves the target only after admin verification", () => {
+  const ctx = fresh({ config: CONFIG_ADMIN_ON });
+  seedAdminFace(ctx);
+  const res = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T003",
+    targetTeacherId: "T999",
+    descriptor: vec(0.1)
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.code, "ADMIN_AUTH_FAILED", "an unknown target must not be revealed to a non-admin");
+
+  const inactive = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T002",
+    descriptor: vec(0.1)
+  });
+  assert.equal(inactive.ok, false);
+  assert.equal(inactive.code, "TEACHER_INACTIVE");
+
+  const unknown = call(ctx, {
+    action: "createEnrollToken",
+    adminTeacherId: "T001",
+    targetTeacherId: "T999",
+    descriptor: vec(0.1)
+  });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, "TEACHER_NOT_FOUND");
+});
+
 // ---- Automatic leave trigger -----------------------------------------------
 
 test("createAutoLeaveTrigger is idempotent and targets the right handler", () => {

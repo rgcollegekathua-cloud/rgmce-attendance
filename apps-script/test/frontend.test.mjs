@@ -510,6 +510,24 @@ test("attendance verification uses stable single-face capture and keeps face mat
   assert.ok(!/EAR/.test(code), "no EAR in app.js");
 });
 
+test("admin enrollment page creates a face-checked, teacher-bound token link", () => {
+  const html = fs.readFileSync(path.join(here, "..", "..", "docs", "admin-enroll.html"), "utf8");
+  assert.match(html, /action:\s*"createEnrollToken"/);
+  assert.match(html, /adminTeacherId:\s*adminId/);
+  assert.match(html, /targetTeacherId:\s*targetId/);
+  assert.match(html, /descriptor:\s*descriptor/);
+  assert.match(html, /ADMIN_TEACHER_IDS/);
+  assert.match(html, /link\.hash\s*=/);
+  assert.ok(!/token\s*=\s*prompt\(/i.test(html), "the token must be generated server-side");
+});
+
+test("enrollment page prefills a token link from the URL fragment", () => {
+  const html = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");
+  assert.match(html, /window\.location\.hash/);
+  assert.match(html, /params\.get\("teacher"\)/);
+  assert.match(html, /params\.get\("token"\)/);
+});
+
 test("browser liveness is documented as not spoof-proof", () => {
   const index = fs.readFileSync(path.join(here, "..", "..", "docs", "index.html"), "utf8");
   const enroll = fs.readFileSync(path.join(here, "..", "..", "docs", "enroll.html"), "utf8");

@@ -200,6 +200,27 @@ adds a private `Faces` sheet and the new `Config` keys; existing data is untouch
    - no face / camera denied → rejected.
 5. To re-enroll, generate a new token (old templates are replaced for that teacher).
 
+### Create enrollment tokens from the frontend (no Apps Script needed)
+
+An active admin can create tokens from `docs/admin-enroll.html`:
+
+1. Add a `Config` row `ADMIN_TEACHER_IDS` with one or more Teacher IDs, comma
+   separated (for example `T007` or `T001, T007`). This row is the allowlist for
+   the frontend admin action. Leave it blank to disable the action.
+2. Make sure the admin's own face is already enrolled with valid consent.
+3. Open `https://YOUR-SITE/admin-enroll.html`, enter the admin Teacher ID and the
+   Teacher ID to enroll, tick the consent box, and pass the face check.
+4. Copy the generated enrollment link and send it to the teacher. The token is
+   bound to that teacher, expires in **15 minutes** and works **once**.
+5. The link pre-fills the Teacher ID and token on `docs/enroll.html`; the teacher
+   still ticks consent and captures their face.
+
+The action checks the `ADMIN_TEACHER_IDS` allowlist, that the admin is active, and
+that the admin's face matches their stored template. It returns a generic “Admin
+verification failed” message for any admin check failure. If `ADMIN_TEACHER_IDS`
+is missing/blank, the action is disabled. `createEnrollmentToken()` remains as an
+Apps Script fallback.
+
 ### Check coverage before enabling globally
 
 Run `getFaceEnrollmentCoverage()` in the Apps Script editor. It returns

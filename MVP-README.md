@@ -86,11 +86,13 @@ Face verification is **off by default** (`REQUIRE_FACE = no`). When enabled, a
 teacher must register their face once and the server compares each Check In/Check
 Out against the stored template.
 
-- **Enrollment (admin):** add a temporary helper
-  `function makeToken() { return createEnrollmentToken('T001'); }`, run it once and
-  copy the token (Apps Script's Run button does not accept arguments). Open
-  `docs/enroll.html`, enter the Teacher ID, the one-time token and consent, then
-  capture the face. Tokens expire after 15 minutes and cannot be reused.
+- **Enrollment (admin):** open `docs/admin-enroll.html`, enter the admin Teacher ID
+  and the Teacher ID to enroll, tick consent and pass the admin face check. The
+  admin must be listed in `ADMIN_TEACHER_IDS` in the `Config` sheet (comma
+  separated) and have an enrolled face. Copy the generated link; it pre-fills the
+  Teacher ID and one-time token on `docs/enroll.html`. Tokens expire after 15
+  minutes and cannot be reused. The Apps Script helper
+  `createEnrollmentToken('T001')` remains available as a fallback.
 - **Capture:** the phone's front camera detects exactly one face, waits until the
   face is stable across consecutive frames, then rechecks that exactly one face is
   still visible before computing a 128-dimension face template. The camera stops
@@ -170,7 +172,8 @@ cannot bypass the check.
 | `docs/index.html` | The app page (served by GitHub Pages) |
 | `docs/styles.css` | Mobile-friendly styling |
 | `docs/app.js` | Teacher ID flow, GPS/face flow, action buttons |
-| `docs/enroll.html` | One-time admin face enrollment page (token + consent) |
+| `docs/enroll.html` | One-time face enrollment page (token + consent) |
+| `docs/admin-enroll.html` | Admin face check + enrollment-token generator |
 | `docs/vendor/`, `docs/models/` | Version-pinned face-api library and models (~8 MB) |
 | `apps-script/Code.gs` | The whole backend — paste into Google Apps Script |
 | `apps-script/test/logic.test.mjs` | Local tests for the backend rules |
@@ -194,10 +197,12 @@ stored — no photographs. Delete a row to remove a teacher's biometric data.
 
 **Config sheet:** `Key | Value` with `COLLEGE_LAT`, `COLLEGE_LNG`, `RADIUS_M`,
 `MAX_ACCURACY_M`, `LATE_AFTER`, `REQUIRE_FACE`, `REQUIRE_WIFI`,
-`FACE_MATCH_THRESHOLD`, `ENABLE_FACE_TEST`, `WIFI_TOKEN_TTL_S`. Edit these values
-directly in the sheet — no code change needed. The confirmed campus coordinates are
-`32.40467558, 75.50894737`. `REQUIRE_FACE`, `REQUIRE_WIFI` and `ENABLE_FACE_TEST`
-all default to `no`.
+`FACE_MATCH_THRESHOLD`, `ENABLE_FACE_TEST`, `WIFI_TOKEN_TTL_S`,
+`ADMIN_TEACHER_IDS`. Edit these values directly in the sheet — no code change
+needed. `ADMIN_TEACHER_IDS` is a comma-separated allowlist for the frontend admin
+token generator; leave it blank to disable that action. The confirmed campus
+coordinates are `32.40467558, 75.50894737`. `REQUIRE_FACE`, `REQUIRE_WIFI` and
+`ENABLE_FACE_TEST` all default to `no`.
 
 > **Radius/accuracy discrepancy:** the current configuration uses `RADIUS_M = 200`
 > and `MAX_ACCURACY_M = 250`, while an earlier project configuration used `100` and

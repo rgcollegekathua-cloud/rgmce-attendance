@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b6b3a" />
+  <meta name="robots" content="noindex" />
+  <title>RGMCE Admin Enrollment Token</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <img src="Images/Logo.png" alt="RGMCE Logo" class="site-logo" onerror="this.style.display='none'" />
+    <h1>Rajiv Gandhi Memorial College of Education</h1>
+    <p class="subtitle">Administrator: Create Enrollment Token</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Verify admin face</h2>
+      <p class="hint">
+        Your face is checked against your enrolled template before a token is created.
+        The token is bound to the teacher, expires in 15 minutes and works once.
+        Your Teacher ID must be listed in <code>ADMIN_TEACHER_IDS</code> in the
+        <code>Config</code> sheet.
+      </p>
+
+      <form id="admin-form" autocomplete="off">
+        <input id="admin-id" type="text" autocapitalize="characters" spellcheck="false"
+               required placeholder="Your admin Teacher ID" />
+        <input id="target-id" type="text" autocapitalize="characters" spellcheck="false"
+               required placeholder="Teacher ID to enroll" />
+        <label class="consent">
+          <input id="consent" type="checkbox" required />
+          <span>I consent to using my face to verify this administrator action.</span>
+        </label>
+        <button type="submit" id="start-btn" class="btn btn-primary">Verify Admin Face &amp; Create Token</button>
+      </form>
+
+      <p class="hint small" id="admin-status"></p>
+    </section>
+
+    <section class="card hidden" id="camera-card">
+      <h2>Capture admin face</h2>
+      <p class="hint" id="camera-status">Camera ready</p>
+      <div class="camera-wrap">
+        <video id="face-video" playsinline autoplay muted></video>
+      </div>
+      <button type="button" id="cancel-btn" class="btn btn-secondary">Cancel</button>
+    </section>
+
+    <section class="card hidden" id="result-card">
+      <h2>Enrollment token</h2>
+      <p class="hint" id="result-text"></p>
+      <label class="hint small" for="result-token">Token</label>
+      <input id="result-token" type="text" readonly />
+      <label class="hint small" for="result-link">Enrollment link</label>
+      <input id="result-link" type="text" readonly />
+      <button type="button" id="copy-btn" class="btn btn-secondary">Copy link</button>
+      <button type="button" id="again-btn" class="btn btn-secondary">Create another</button>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p class="small">
+      Admin verification uses the same face check as attendance and is a deterrent,
+      not spoof-proof authentication. Only a mathematical template is stored.
+    </p>
+    <p class="small"><a href="enroll.html">Teacher enrollment page</a></p>
+  </footer>
+
+  <script>
+    "use strict";
+
+    /* Keep this in sync with ENDPOINT in docs/app.js and docs/enroll.html */
+    var ENDPOINT = "https://script.google.com/macros/s/AKfycbw7yrGHk_4FXOO7VZq9rLTixSqbJFHHzxDlz3V1fuH12MBQ2JcLfaqSk5Mq348BJBgX/exec";
+    var MODEL_URL = "models";
+    var LIB_URL = "vendor/face-api.js";
+    var cameraStream = null;
+    var session = { done: false };
+
+    function $(id) { return document.getElementById(id); }
+    function setStatus(text) { $("admin-status").textContent = text || ""; }
+    function setCameraStatus(text) { $("camera-status").textContent = text || ""; }
+
+    function callBackend(payload) {
+      return fetch(ENDPOINT, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload)
+      }).then(function (res) {
+        if (!res.ok) throw new Error("Server error (HTTP " + res.status + ").");
+        return res.json();
+      }).then(function (data) {
+        if (!data || data.ok !== true) {
+          throw new Error(data && data.error ? data.error : "Unexpected server response.");
+        }
+        return data;
+      });
+    }
+
+    function loadFaceApi() {
+      return new Promise(function (resolve, reject) {
+        var script = document.createElement("script");
+        script.src = LIB_URL;
+        script.async = true;
+        script.onload = function () {
+          if (typeof faceapi === "undefined") { reject(new Error("Face library failed to load (faceapi undefined).")); return; }
+          var steps = [
+            { name: "tiny_face_detector", load: function () { return faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL); } },
+            { name: "face_landmark_68", load: function () { return faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL); } },
+            { name: "face_recognition", load: function () { return faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL); } }
+          ];
+          var i = 0;
+          function next() {
+            if (i >= steps.length) { resolve(); return; }
+            var step = steps[i];
+            setStatus("Loading face models (" + (i + 1) + "/3: " + step.name + ")...");
+            step.load().then(function () { i++; next(); }).catch(function (err) {
+              var msg = (err && (err.message || err.toString())) || String(err);
+              console.error("Face model load failed:", step.name, err);
+              reject(new Error("Model load failed (" + (i + 1) + "/3 " + step.name + "): " + msg));
+            });
+          }
+          next();
+        };
+        script.onerror = function () { reject(new Error("Face library not found at " + LIB_URL + ".")); };
+        document.head.appendChild(script);
+      });
+    }
+
+    function createStableFaceCapture() {
+      var STABLE_FRAMES_REQUIRED = 3;
+      var stableCount = 0;
+      return {
+        observe: function (faceCount) {
+          if (faceCount === 1) { stableCount++; } else { stableCount = 0; }
+          return { stableCount: stableCount, ready: stableCount >= STABLE_FRAMES_REQUIRED, required: STABLE_FRAMES_REQUIRED };
+        },
+        reset: function () { stableCount = 0; },
+        required: STABLE_FRAMES_REQUIRED
+      };
+    }
+
+    function stopCamera() {
+      if (cameraStream) {
+        cameraStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { /* ignore */ } });
+      }
+      cameraStream = null;
+      var v = $("face-video");
+      try { v.pause(); } catch (e) { /* ignore */ }
+      v.srcObject = null;
+      $("camera-card").classList.add("hidden");
+    }
+
+    function captureDescriptor(video) {
+      return new Promise(function (resolve, reject) {
+        var start = Date.now();
+        var stability = createStableFaceCapture();
+        var options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 });
+        var settled = false;
+        var watchdog = null;
+
+        function stop(err, descriptor) {
+          if (settled) return;
+          settled = true;
+          if (watchdog) clearTimeout(watchdog);
+          if (err) reject(err); else resolve(descriptor);
+        }
+
+        watchdog = setTimeout(function () {
+          stop(new Error("Face capture timed out. Please try again in a brighter place."));
+        }, 25000);
+
+        function snapshot() {
+          var canvas = document.createElement("canvas");
+          canvas.width = video.videoWidth;
+          canvas.height = video.videoHeight;
+          canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+          return canvas;
+        }
+
+        function tick() {
+          if (settled) return;
+          if (session.done) { stop(new Error("Cancelled.")); return; }
+          if (Date.now() - start > 20000) { stop(new Error("Timed out. Please try again.")); return; }
+          if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+            setCameraStatus("Starting camera...");
+            setTimeout(tick, 150);
+            return;
+          }
+          faceapi.detectAllFaces(video, options).withFaceLandmarks().then(function (results) {
+            if (settled) return;
+            if (!results || results.length === 0) { setCameraStatus("No face detected. Move closer."); stability.reset(); setTimeout(tick, 150); return; }
+            if (results.length > 1) { setCameraStatus("Multiple faces detected. Only the admin should be visible."); stability.reset(); setTimeout(tick, 150); return; }
+            var stable = stability.observe(1);
+            if (!stable.ready) {
+              setCameraStatus("Detecting face... hold still (" + stable.stableCount + "/" + stable.required + ")");
+              setTimeout(tick, 150);
+              return;
+            }
+            setCameraStatus("Capturing face...");
+            var frame = snapshot();
+            faceapi.detectAllFaces(frame, options).withFaceLandmarks().withFaceDescriptors().then(function (singles) {
+              if (settled) return;
+              if (!singles || singles.length === 0) { setCameraStatus("Face lost. Hold still."); stability.reset(); setTimeout(tick, 150); return; }
+              if (singles.length > 1) { setCameraStatus("Multiple faces detected. Only the admin should be visible."); stability.reset(); setTimeout(tick, 150); return; }
+              if (!singles[0].descriptor) { setCameraStatus("Could not read the face. Hold still and improve lighting."); stability.reset(); setTimeout(tick, 200); return; }
+              stop(null, Array.prototype.slice.call(singles[0].descriptor));
+            }).catch(function (err) {
+              if (settled) return;
+              var msg = (err && (err.message || err.toString())) || String(err);
+              console.error("Face capture error:", err);
+              setCameraStatus("Could not capture the face (" + msg + "). Hold still and retry.");
+              stability.reset();
+              setTimeout(tick, 400);
+            });
+          }).catch(function (err) {
+            if (settled) return;
+            var msg = (err && (err.message || err.toString())) || String(err);
+            console.error("Face detect error:", err);
+            setCameraStatus("Model error: " + msg);
+            stability.reset();
+            setTimeout(tick, 800);
+          });
+        }
+        tick();
+      });
+    }
+
+    $("admin-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var adminId = $("admin-id").value.trim().toUpperCase();
+      var targetId = $("target-id").value.trim().toUpperCase();
+      if (!adminId || !targetId) return;
+      if (!$("consent").checked) { setStatus("Consent is required before the admin face check."); return; }
+      $("start-btn").disabled = true;
+      $("result-card").classList.add("hidden");
+      setStatus("Loading face models...");
+      session = { done: false };
+
+      loadFaceApi().then(function () {
+        setStatus("Opening camera...");
+        return navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+      }).then(function (stream) {
+        cameraStream = stream;
+        var video = $("face-video");
+        $("camera-card").classList.remove("hidden");
+        video.srcObject = stream;
+        return video.play().then(function () { return captureDescriptor(video); });
+      }).then(function (descriptor) {
+        stopCamera();
+        setStatus("Verifying admin face...");
+        return callBackend({
+          action: "createEnrollToken",
+          adminTeacherId: adminId,
+          targetTeacherId: targetId,
+          descriptor: descriptor
+        });
+      }).then(function (data) {
+        var link = new URL("enroll.html", window.location.href);
+        link.hash = new URLSearchParams({
+          teacher: data.teacherId,
+          token: data.token
+        }).toString();
+        $("result-token").value = data.token;
+        $("result-link").value = link.href;
+        $("result-text").textContent = "Token created for " + data.teacherId +
+          ". It expires in 15 minutes and works once.";
+        $("result-card").classList.remove("hidden");
+        setStatus("Token created.");
+      }).catch(function (err) {
+        stopCamera();
+        setStatus(err && err.message ? err.message : String(err));
+      }).then(function () {
+        $("start-btn").disabled = false;
+      });
+    });
+
+    $("cancel-btn").addEventListener("click", function () {
+      session.done = true;
+      stopCamera();
+      setStatus("Cancelled.");
+    });
+
+    $("copy-btn").addEventListener("click", function () {
+      var link = $("result-link");
+      link.focus();
+      link.select();
+      var text = link.value;
+      function copied() { setStatus("Enrollment link copied."); }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(copied, function () {
+          try { document.execCommand("copy"); copied(); } catch (e) { setStatus("Select the link and copy it manually."); }
+        });
+      } else {
+        try { document.execCommand("copy"); copied(); } catch (e) { setStatus("Select the link and copy it manually."); }
+      }
+    });
+
+    $("again-btn").addEventListener("click", function () {
+      $("result-card").classList.add("hidden");
+      $("result-token").value = "";
+      $("result-link").value = "";
+      $("target-id").value = "";
+      $("target-id").focus();
+      setStatus("");
+    });
+  </script>
+</body>
+</html>

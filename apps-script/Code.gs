@@ -19,6 +19,7 @@ var SHEET_CONFIG = "Config";
 var SHEET_LEAVE = "Leaves";
 var SHEET_FACES = "Faces";
 var LOCK_WAIT_MS = 10000;
+var ENROLL_TOKEN_TTL_SECONDS = 900;
 
 // Face templates: only this version is understood. Older/newer versions must
 // be re-enrolled rather than silently accepted.
@@ -51,7 +52,11 @@ var CONFIG_DEFAULTS = [
   ["FACE_MATCH_THRESHOLD", 0.6],
   // Maximum accepted lifetime of a Wi-Fi proof token minted by the gateway
   // (Cloudflare Worker). The gateway's own TTL must not exceed this value.
-  ["WIFI_TOKEN_TTL_S", 120]
+  ["WIFI_TOKEN_TTL_S", 120],
+  // Comma-separated Teacher IDs allowed to create enrollment tokens from the
+  // frontend admin page. Empty disables the frontend admin action; the Apps
+  // Script helper createEnrollmentToken() still works as a fallback.
+  ["ADMIN_TEACHER_IDS", ""]
 ];
 
 var HEADERS_TEACHERS = ["Teacher ID", "Teacher Name", "Active"];
@@ -86,6 +91,7 @@ function doPost(e) {
     if (payload.action === "mark") return jsonOut_(handleMark_(payload));
     if (payload.action === "leave") return jsonOut_(handleLeave_(payload));
     if (payload.action === "enrollFace") return jsonOut_(handleEnrollFace_(payload));
+    if (payload.action === "createEnrollToken") return jsonOut_(handleCreateEnrollToken_(payload));
     if (payload.action === "testFaceMatch") return jsonOut_(handleTestFaceMatch_(payload));
     return jsonOut_({ ok: false, error: "Unknown action." });
   } catch (err) {
@@ -694,7 +700,7 @@ function writeEnrollmentAttempt_(token, teacherId, stamp) {
   if (!token) return;
   try {
     CacheService.getScriptCache().put(enrollmentAttemptKey_(token),
-      JSON.stringify({ teacherId: teacherId, stamp: stamp }), 900);
+      JSON.stringify({ teacherId: teacherId, stamp: stamp }), ENROLL_TOKEN_TTL_SECONDS);
   } catch (e) { /* best effort; the token itself is the authority */ }
 }
 
@@ -726,7 +732,7 @@ function retireEnrollmentToken_(token, teacherId) {
   } catch (e) { /* fall through to the marker */ }
   try {
     var markerCache = CacheService.getScriptCache();
-    markerCache.put(key, "USED:" + teacherId, 900);
+    markerCache.put(key, "USED:" + teacherId, ENROLL_TOKEN_TTL_SECONDS);
     var after = markerCache.get(key);
     if (after && String(after).indexOf("USED:") === 0) {
       return { retired: true, method: "invalidated" };
@@ -887,16 +893,71 @@ function handleEnrollFace_(payload) {
   return enrollmentSavedResponse_(teacherId, stamp, retired, null);
 }
 
+// Creates a one-time enrollment token for another teacher after checking that
+// the caller is an active admin (ADMIN_TEACHER_IDS) and that the caller's face
+// matches their enrolled template. The target teacher is only looked up after
+// the admin passes, so an unauthenticated caller cannot enumerate teachers.
+function handleCreateEnrollToken_(payload) {
+  var cfg = readConfig_();
+  var adminId = normalizeId_(payload.adminTeacherId);
+  var targetId = normalizeId_(payload.targetTeacherId);
+  if (!adminId) return { ok: false, error: "Enter the admin Teacher ID." };
+  if (!targetId) return { ok: false, error: "Enter the Teacher ID to enroll." };
+
+  var admins = adminTeacherIdSet_(cfg);
+  var anyAdmin = false;
+  for (var key in admins) {
+    if (Object.prototype.hasOwnProperty.call(admins, key)) { anyAdmin = true; break; }
+  }
+  if (!anyAdmin) {
+    return { ok: false, code: "ADMIN_ENROLL_NOT_CONFIGURED", error: "Admin enrollment is not configured. Add ADMIN_TEACHER_IDS to Config." };
+  }
+  if (!admins[adminId]) {
+    return { ok: false, code: "ADMIN_AUTH_FAILED", error: "Admin verification failed. Check the admin Teacher ID and face." };
+  }
+
+  var admin = findTeacher_(adminId);
+  if (!admin || !admin.active) {
+    return { ok: false, code: "ADMIN_AUTH_FAILED", error: "Admin verification failed. Check the admin Teacher ID and face." };
+  }
+
+  // The exact face error is deliberately collapsed so this public action does
+  // not reveal whether an admin ID is enrolled, has consent, or has a
+  // duplicate/invalid template.
+  var face = verifyFaceEvidence_(adminId, payload, cfg);
+  if (face.ok !== true) {
+    try { Logger.log("createEnrollToken admin check failed for " + adminId + ": " + face.code); } catch (e) { /* ignore */ }
+    return { ok: false, code: "ADMIN_AUTH_FAILED", error: "Admin verification failed. Check the admin Teacher ID and face." };
+  }
+
+  var target = findTeacher_(targetId);
+  if (!target) return { ok: false, code: "TEACHER_NOT_FOUND", error: "Teacher " + targetId + " was not found." };
+  if (!target.active) return { ok: false, code: "TEACHER_INACTIVE", error: "This Teacher ID is inactive." };
+
+  var token = mintEnrollmentToken_(targetId);
+  return {
+    ok: true,
+    adminTeacherId: adminId,
+    teacherId: targetId,
+    token: token,
+    expiresInSeconds: ENROLL_TOKEN_TTL_SECONDS
+  };
+}
+
+function mintEnrollmentToken_(teacherId) {
+  var cache = CacheService.getScriptCache();
+  var token = Utilities.getUuid().replace(/-/g, "").slice(0, 12).toUpperCase();
+  cache.put(enrollmentTokenKey_(token), teacherId, ENROLL_TOKEN_TTL_SECONDS);
+  return token;
+}
+
 // Run this from the Apps Script editor to create a one-time enrollment token.
 function createEnrollmentToken(teacherId) {
   var id = normalizeId_(teacherId);
   if (!id) throw new Error("Pass a Teacher ID, e.g. createEnrollmentToken('T001').");
   var teacher = findTeacher_(id);
   if (!teacher) throw new Error("Teacher " + id + " was not found in the Teachers sheet.");
-  var cache = CacheService.getScriptCache();
-  var token = Utilities.getUuid().replace(/-/g, "").slice(0, 12).toUpperCase();
-  cache.put("ENROLL_" + token, id, 900);
-  return token;
+  return mintEnrollmentToken_(id);
 }
 
 function getSheet_() {
@@ -1047,6 +1108,18 @@ function isActive_(value) {
 
 function normalizeId_(value) {
   return String(value == null ? "" : value).trim().toUpperCase();
+}
+
+// Accepts a comma/space/semicolon separated list of Teacher IDs in Config.
+function adminTeacherIdSet_(cfg) {
+  var raw = String(cfg && cfg.ADMIN_TEACHER_IDS != null ? cfg.ADMIN_TEACHER_IDS : "");
+  var parts = raw.split(/[\s,;]+/);
+  var ids = {};
+  for (var i = 0; i < parts.length; i++) {
+    var id = normalizeId_(parts[i]);
+    if (id) ids[id] = true;
+  }
+  return ids;
 }
 
 function validateCoords_(lat, lng) {
