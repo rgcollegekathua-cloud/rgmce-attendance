@@ -114,7 +114,7 @@ Teachers who have no check-in and no leave by 3:00 PM IST should be marked
 1. In the Apps Script editor, choose `createAutoLeaveTrigger` in the function
    dropdown and click **Run** **once**.
 2. Open the **Triggers** page (clock icon in the left sidebar). Confirm there is
-   exactly one time-driven trigger for `autoMarkAbsentAsLeave` (daily, ~3:01 PM
+   exactly one time-driven trigger for `autoMarkAbsentAsLeave` (daily, ~3:30 PM
    IST).
 3. Running `createAutoLeaveTrigger()` again is safe: it deletes any existing
    trigger for that function before creating a new one, so duplicates are not

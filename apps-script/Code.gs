@@ -1242,15 +1242,18 @@ function createAutoLeaveTrigger() {
       ScriptApp.deleteTrigger(triggers[i]);
     }
   }
-  // Create trigger just after 3:00 PM IST daily
+  // Create the trigger safely after 3:00 PM IST. nearMinute() may fire up to
+  // 15 minutes early, so 3:30 PM (3:15-3:45) guarantees the 3:00 PM cutoff has
+  // already passed; otherwise an early run would see "within college hours" and
+  // skip the whole day.
   ScriptApp.newTrigger("autoMarkAbsentAsLeave")
     .timeBased()
     .everyDays(1)
     .atHour(15)
-    .nearMinute(1)
+    .nearMinute(30)
     .inTimezone(TIMEZONE)
     .create();
-  return "Auto-leave trigger created for 3:01 PM IST daily.";
+  return "Auto-leave trigger created for ~3:30 PM IST daily.";
 }
 
 /**
@@ -1266,8 +1269,12 @@ function autoMarkAbsentAsLeave() {
   }
   try {
     var now = new Date();
-    // Only auto-mark leave if it's after 3:00 PM IST
-    if (isWithinAllowedHours_(now)) {
+    // Only auto-mark after the 3:00 PM IST cutoff. Checking the cutoff directly
+    // (instead of "is within 8-3") also stops a manual run at, say, 2 AM from
+    // marking a brand-new day as Leave.
+    var istMinutes = Number(Utilities.formatDate(now, TIMEZONE, "HH")) * 60 +
+      Number(Utilities.formatDate(now, TIMEZONE, "mm"));
+    if (isNaN(istMinutes) || istMinutes < 15 * 60) {
       return;
     }
 

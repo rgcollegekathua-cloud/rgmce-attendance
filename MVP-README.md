@@ -75,7 +75,7 @@ the status card offers a retry.
 
 An administrator must run `createAutoLeaveTrigger()` **once** from the Apps Script
 editor and confirm on the **Triggers** page that one time-driven trigger exists for
-`autoMarkAbsentAsLeave`. It runs daily around 3:01 PM IST, removes any previous
+`autoMarkAbsentAsLeave`. It runs daily around 3:30 PM IST, removes any previous
 trigger for that job before creating a new one, and skips inactive teachers, anyone
 who already checked in, and anyone already on leave. It never overwrites existing
 attendance or leave rows.
