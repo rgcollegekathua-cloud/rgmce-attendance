@@ -298,9 +298,10 @@ anything the browser reports (SSID, local IP or MAC). The flow is:
 2. Set Worker secrets/variables:
    - `WIFI_TOKEN_SECRET` - long random value (for example `openssl rand -hex 32`).
    - `ALLOWED_IPS` - the college's public egress IP(s), comma/space separated.
-     IPv4 CIDR is allowed (for example `203.0.113.0/24`); list IPv6 exactly.
-     This is configurable and is **not assumed static** - update it when the ISP
-     changes the college's public IP.
+     IPv4 and IPv6 CIDR are both allowed (for example `203.0.113.0/24` or
+     `2409:40d5:8e:1aaa::/64`). On IPv6 every device has its own address, so list
+     the campus prefix, not one phone's full address. This is configurable and is
+     **not assumed static** - update it when the ISP changes the prefix.
    - `TOKEN_TTL_SECONDS` - optional, 30-600, default 120. Do not exceed the
      backend `WIFI_TOKEN_TTL_S` value.
    - `ALLOWED_ORIGIN` - optional, set to the GitHub Pages origin.

@@ -141,8 +141,10 @@ cannot bypass the check.
 - Activation order: deploy the Worker -> set its variables/secret -> add the same
   secret to Apps Script -> set `WIFI_VERIFIER_URL` and publish the site -> verify
   from campus and mobile -> only then set `REQUIRE_WIFI = yes`.
-- Maintain `ALLOWED_IPS` whenever the college's public egress IP changes; it is not
-  assumed static. IPv4 CIDR is supported; IPv6 must be listed exactly.
+- Maintain `ALLOWED_IPS` whenever the college's public egress IP/prefix changes; it is
+  not assumed static. IPv4 and IPv6 CIDR are both supported. On an IPv6 network each
+  device gets its own address, so list the campus prefix (e.g.
+  `2409:40d5:8e:1aaa::/64`), never a single device's full IPv6 address.
 - If `REQUIRE_WIFI = yes` without that setup, marks fail closed with a clear
   message; they are never silently bypassed.
 - Automatic Leave is unaffected: `autoMarkAbsentAsLeave` runs from its existing
