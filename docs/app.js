@@ -509,15 +509,35 @@ function captureFaceDescriptor(video, session) {
       stop(new Error("Face capture timed out. Please try again in a brighter place."));
     }, 25000);
 
+    function withTimeout(promise, ms, message) {
+      return new Promise(function (resolve, reject) {
+        var t = setTimeout(function () { reject(new Error(message)); }, ms);
+        promise.then(function (v) {
+          clearTimeout(t);
+          resolve(v);
+        }, function (e) {
+          clearTimeout(t);
+          reject(e);
+        });
+      });
+    }
+
     // Take a still picture of the current video frame. The face is read from
     // this picture (the "click"), not from the moving live stream, so the
     // descriptor reflects exactly the frame the teacher held still for.
     function snapshot() {
-      var canvas = document.createElement("canvas");
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
-      return canvas;
+      try {
+        var canvas = document.createElement("canvas");
+        canvas.width = video.videoWidth || 0;
+        canvas.height = video.videoHeight || 0;
+        if (!canvas.width || !canvas.height) return null;
+        var ctx = canvas.getContext("2d");
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        return canvas;
+      } catch (e) {
+        return null;
+      }
     }
 
     function tick() {
@@ -582,7 +602,15 @@ function captureFaceDescriptor(video, session) {
           faceStatus("Capturing face...");
           // Click the picture, then read exactly one face from that still image.
           var frame = snapshot();
-          faceapi.detectAllFaces(frame, options).withFaceLandmarks().withFaceDescriptors()
+          if (!frame) {
+            faceStatus("Camera frame not ready. Hold still...");
+            stability.reset();
+            holdStart = 0;
+            lastBox = null;
+            setTimeout(tick, 150);
+            return;
+          }
+          withTimeout(faceapi.detectAllFaces(frame, options).withFaceLandmarks().withFaceDescriptors(), 8000, "Face capture timed out while reading the photo.")
             .then(function (singles) {
               if (settled) return;
               if (!singles || singles.length === 0) {
@@ -615,6 +643,10 @@ function captureFaceDescriptor(video, session) {
               if (settled) return;
               var msg = (err && (err.message || err.toString())) || String(err);
               console.error("Face capture error:", err);
+              if (/timed out/i.test(msg)) {
+                stop(new Error("Face capture timed out. Please try again in a brighter place."));
+                return;
+              }
               faceStatus("Could not capture your face (" + msg + "). Hold still and retry.");
               stability.reset();
               holdStart = 0;
